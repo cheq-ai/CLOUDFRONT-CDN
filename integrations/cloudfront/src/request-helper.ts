@@ -12,6 +12,8 @@ import { ActionStrategy } from '../../core/models/action-strategy.model';
 import { Ids, RTIResponse } from '../../core/models/rti-response.model';
 import { generateDefaultBlockPage } from '../../core/helpers/block-page-helpers';
 import { Mode } from '../../core/models/mode.model';
+import { queryPairName, safeReturnPath, sameSitePath } from './return-path';
+import { CircuitBreaker } from './circuit-breaker';
 
 export enum RequestType {
   VIEWER_REQUEST,
@@ -21,8 +23,16 @@ export enum RequestType {
 const logger = new RTIHttpsLoggerService(`${name}-${version}`, config);
 const rtiHelperService = new RTIHelperService(config);
 const rtiService = new RTIHttpsService(config);
+const circuitBreaker = new CircuitBreaker(config.circuitBreaker);
+
+// Time limit for everything the handler waits for (config.maxDurationMs). CloudFront stops a viewer-request Lambda at 5 s.
+const DEFAULT_MAX_DURATION_MS = { [RequestType.VIEWER_REQUEST]: 4000, [RequestType.ORIGIN_REQUEST]: 10000 };
+// Errors are always in CloudWatch (console.error). The copy sent to the logger gets this long, then the visitor is
+// answered; the send may still finish when the container handles its next request.
+const ERROR_LOG_WAIT_MS = 250;
 
 export const handle = async (event: CloudFrontRequestEvent, requestType: RequestType): Promise<CloudFrontRequestResult> => {
+    const deadline = Date.now() + (config.maxDurationMs && config.maxDurationMs > 0 ? config.maxDurationMs : DEFAULT_MAX_DURATION_MS[requestType]);
     //debugger; // Pause for breakpoints when using SAM - remove for production
     const isDebugEnabled = config.debug;
 
@@ -48,6 +58,11 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
 
         if (rtiHelperService.shouldIgnore(requestURL.pathname)) {
             return cfRequest;
+        }
+
+        // RTI failed repeatedly in this container: pass without waiting for another timeout (config.circuitBreaker).
+        if (circuitBreaker.isOpen()) {
+            return passUnchecked(cfRequest);
         }
 
         // A visitor coming back from a solved challenge: put the Referer of the request that was challenged back
@@ -94,14 +109,21 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         }
 
         // Call RTI service
-        const rtiResponse = await rtiService.callRTI(payload);
+        let rtiResponse: RTIResponse;
+        try {
+            rtiResponse = await rtiService.callRTI(payload, Math.max(0, deadline - Date.now()));
+            circuitBreaker.onSuccess();
+        } catch (e) {
+            circuitBreaker.onFailure();
+            throw e;
+        }
 
         if (isDebugEnabled) {
             console.log(`RTI Response: ${JSON.stringify(rtiResponse)}`);
         }
 
         if (config.telemetry) {
-            await logger.info(`rti_duration: ${Date.now() - startRTI}`);
+            await atMost(logger.info(`rti_duration: ${Date.now() - startRTI}`), deadline - Date.now());
         }
 
         // A request that carries a solved challenge (config.isChallengeAnswer, e.g. the Turnstile form POST) is always
@@ -174,12 +196,12 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
                                 }
                                 break;
                             }
-                            const challengeResult = await config.challenge(cfRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse));
+                            const challengeResult = await config.challenge(cfRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse), deadline);
                             return challengeResult;
                         }
                         break;
                     } catch (e) {
-                        await reportChallengeError(getCfRequestId(event), e);
+                        await reportChallengeError(getCfRequestId(event), e, deadline);
                         return challengeAnswer ? failOpenAnswer(cfRequest) : cfRequest;
                     }
                 default:
@@ -194,9 +216,9 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
                 return failOpenAnswer(cfRequest);
             }
             try {
-                return await config.challenge(cfRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse));
+                return await config.challenge(cfRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse), deadline);
             } catch (e) {
-                await reportChallengeError(getCfRequestId(event), e);
+                await reportChallengeError(getCfRequestId(event), e, deadline);
                 return failOpenAnswer(cfRequest);
             }
         }
@@ -213,45 +235,61 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         const err: Error = e as Error;
         const cfRequestId = getCfRequestId(event);
         console.error(`Error handling request '${cfRequestId}':`, err);
-        if (config.logErrors !== false) {
-            await logger.error(`Error handling request '${cfRequestId}': ${err.message}`);
-        }
+        await sendErrorLog(`Error handling request '${cfRequestId}': ${err.message}`, deadline);
     }
 
-    return cfRequest;
+    return passUnchecked(cfRequest);
 };
+
+// Fail-open: the request goes to the origin without a verdict, except a challenge answer, which goes back to its page.
+function passUnchecked(cfRequest: CloudFrontRequest): CloudFrontRequestResult {
+    try {
+        if (config.challenge !== undefined && config.isChallengeAnswer?.(cfRequest)) {
+            return failOpenAnswer(cfRequest);
+        }
+    } catch (e) {
+        console.error("isChallengeAnswer failed, forwarding the request:", e);
+    }
+    return cfRequest;
+}
+
+// Waits for `work` for at most `ms`. The timer is cleared, so it does not keep the Lambda busy.
+async function atMost(work: Promise<void>, ms: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, ms)); })]);
+    clearTimeout(timer);
+}
+
+async function sendErrorLog(message: string, deadline: number): Promise<void> {
+    if (config.logErrors !== false) {
+        await atMost(logger.error(message), Math.min(ERROR_LOG_WAIT_MS, deadline - Date.now()));
+    }
+}
 
 // A challenge answer (the Turnstile form) cannot fail open by being forwarded: the origin would receive a stray POST.
 // It is sent back to the page it came from, without the challenge parameters, as a plain GET (302).
 function failOpenAnswer(cfRequest: CloudFrontRequest): CloudFrontRequestResult {
     const pairs = (cfRequest.querystring || "").split("&").filter((pair) => pair !== "");
-    const nameOf = (pair: string) => decodeURIComponent(pair.split("=")[0]);
     const isChallengeParam = (name: string) => name === "cf-turnstile-response" || name.startsWith("cheq_");
-    const original = pairs.find((pair) => nameOf(pair) === "cheq_original_url")?.split("=").slice(1).join("=");
+    const original = pairs.find((pair) => queryPairName(pair) === "cheq_original_url")?.split("=").slice(1).join("=");
     let location: string | undefined;
     if (original !== undefined) {
         try {
-            const candidate = decodeURIComponent(original);
-            // Same-origin path only: no scheme, no "//host", no control characters.
-            if (/^\/(?!\/)/.test(candidate) && !/[\u0000-\u001f\u007f]/.test(candidate)) {
-                location = candidate;
-            }
+            location = safeReturnPath(decodeURIComponent(original));
         } catch { /* malformed: fall back to the request's own path */ }
     }
     if (location === undefined) {
-        const kept = pairs.filter((pair) => !isChallengeParam(nameOf(pair)));
-        location = kept.length > 0 ? `${cfRequest.uri}?${kept.join("&")}` : cfRequest.uri;
+        const kept = pairs.filter((pair) => !isChallengeParam(queryPairName(pair)));
+        location = sameSitePath(kept.length > 0 ? `${cfRequest.uri}?${kept.join("&")}` : cfRequest.uri);
     }
     return { status: '302', headers: { location: [{ key: 'Location', value: location }], ...noStore } };
 }
 
 // A challenge error is logged and the request passes through (fail-open), like every other error here.
-async function reportChallengeError(cfRequestId: string, e: unknown): Promise<void> {
+async function reportChallengeError(cfRequestId: string, e: unknown, deadline: number): Promise<void> {
     const err: Error = e as Error;
     console.error(`Challenge error handling request '${cfRequestId}':`, err);
-    if (config.logErrors !== false) {
-        await logger.error(`Challenge error handling request '${cfRequestId}': ${err.message}`);
-    }
+    await sendErrorLog(`Challenge error handling request '${cfRequestId}': ${err.message}`, deadline);
 }
 
 async function isValidChallenge(cfRequest : CloudFrontRequest, isDebugEnabled: boolean | undefined): Promise<boolean> {

@@ -442,6 +442,15 @@ describe('challenge', () => {
         expect(post.mock.calls[0][1]).toBe(1500);
     });
 
+    it('gives siteverify only the time left until the deadline', async () => {
+        vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+        const post = stubSiteverify(true);
+        await challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse(), undefined, 1_000_400);
+        await challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse(), undefined, 1_009_000);
+        await challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse(), undefined, 999_000);
+        expect(post.mock.calls.map((call) => call[1])).toEqual([400, 1500, 0]);
+    });
+
     it('rejects when the siteverify call fails (the handler then fails open)', async () => {
         vi.spyOn(HttpsClient.prototype, 'post').mockRejectedValue(new Error('siteverify unreachable'));
         await expect(challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse())).rejects.toThrow('siteverify unreachable');
@@ -957,5 +966,21 @@ describe('original Referer (carried in _cq_ref, restored after the challenge)', 
         it('is wired by createTurnstileChallenge as restoreReferer', () => {
             expect(build(testSettings).restoreReferer).toBe(restoreOriginalReferer);
         });
+    });
+});
+
+describe('a page path that a browser would read as another host', () => {
+    it.each(['//evil.com', '/\\evil.com'])('%j: the form posts to this site and the redirect stays on it', async (uri) => {
+        const page = await challenge({ ...buildTurnstileRequest('a=1'), uri }, buildRTIResponse()) as any;
+        expect(page.body).toContain('action="/evil.com?cheq_challenge=1&amp;cheq_original_url=%2Fevil.com%3Fa%3D1"');
+
+        const getPage = await build({ ...testSettings, submitMethod: 'GET' }).challenge({ ...buildTurnstileRequest(), uri }, buildRTIResponse()) as any;
+        expect(getPage.body).toContain('action="/evil.com" method="GET"');
+
+        // No Host header: the Location is relative, so it must not start with "//".
+        vi.spyOn(HttpsClient.prototype, 'post').mockResolvedValue({ status: 200, statusText: 'OK', body: JSON.stringify({ success: true, action: 'cheq-challenge', hostname: 'shop.test' }) });
+        const solved = await challenge({ ...buildTurnstileRequest('cheq_challenge=1&cf-turnstile-response=tok'), uri }, buildRTIResponse()) as any;
+        expect(solved.status).toBe('302');
+        expect(solved.headers.location[0].value).toBe('/evil.com');
     });
 });

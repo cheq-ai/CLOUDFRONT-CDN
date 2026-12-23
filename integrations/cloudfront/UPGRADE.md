@@ -1,6 +1,6 @@
 # Upgrade and migration guide
 
-How to move an existing CloudFront integration to version **1.0.0**, what has to be configured in AWS and in
+How to move an existing CloudFront integration to version **1.1.0**, what has to be configured in AWS and in
 `src/config.ts`, what changed in a way you can notice, and how to check the result.
 
 Contents
@@ -19,14 +19,15 @@ Contents
 | You have | Signs | Upgrade path |
 |---|---|---|
 | **0.2.x** (any copy delivered before this repository) | `package.json` says `0.2.0`; the challenge form in `src/turnstile-challenge-example.ts` is `method="GET"` with the field names `original_url` and `request_id` | Section 3, all steps |
-| **1.0.0** | `package.json` says `1.0.0`; `CHANGELOG.md` present | Nothing to do |
+| **1.0.0** | `package.json` says `1.0.0`; `CHANGELOG.md` present | [Section 3.1](#31-from-100-to-110) only. Recommended: 1.1.0 contains a security fix |
+| **1.1.0** | `package.json` says `1.1.0` | Nothing to do |
 
 Every release is a git tag. To see exactly what changed between your version and the target:
 
 ```sh
 git fetch --tags
-git diff v0.2.0 v1.0.0 --stat -- integrations/
-git diff v0.2.0 v1.0.0 -- integrations/cloudfront/src/config.ts
+git diff v1.0.0 v1.1.0 --stat -- integrations/      # use v0.2.0 instead of v1.0.0 if that is what you run
+git diff v1.0.0 v1.1.0 -- integrations/cloudfront/src/config.ts
 ```
 
 Files you may have edited locally and must diff before copying over: `src/config.ts` (your keys and routing),
@@ -70,6 +71,8 @@ Files you may have edited locally and must diff before copying over: `src/config
 | `redirectLocation` | only with `redirectReasons` | Config validation fails otherwise |
 | `ignorePaths` | the shipped list (static files, health checks) plus your own | Paths that never go to RTI |
 | `timeout` | `2000` | RTI call timeout in ms. Do not go below 1500 |
+| `maxDurationMs` | leave unset (4000 on viewer-request, 10000 on origin-request) | 1.1.0. One time limit for everything the Lambda waits for in a request. Keep it below 5000 on viewer-request |
+| `circuitBreaker` | leave unset (off) | 1.1.0. Example: `{ failureThreshold: 5, openMs: 30000 }`. Requests pass unchecked while it is open |
 | `keepHeadersNames` | `[]` (all headers) | What RTI receives |
 | `debug` | `false` in production | Debug logs every decision to CloudWatch |
 | `logErrors` | `true` | Sends caught errors to the CHEQ logger as well as CloudWatch |
@@ -89,24 +92,59 @@ Files you may have edited locally and must diff before copying over: `src/config
 
 ## 3. Migration steps
 
+### 3.1 From 1.0.0 to 1.1.0
+
+Your `config.ts` values, `template.yaml`, the CloudFront behaviour and Turnstile stay as they are. Do staging first.
+
+1. **Get the code.** In your copy of the repository, with your own `src/config.ts` in place, apply the difference between
+   the two versions. Your keys and settings are kept.
+   ```sh
+   git fetch https://github.com/cheq-ai/CLOUDFRONT-CDN.git --tags
+   git diff --binary v1.0.0 v1.1.0 | git apply
+   ```
+   If a file you changed yourself does not apply, `git apply` changes nothing and names the file. Without git, download
+   the release archive and copy your values into its `src/config.ts`.
+2. **Check and build.** `package.json` must now say `1.1.0`.
+   ```sh
+   cd integrations/cloudfront
+   npm ci
+   npx tsc && npx vitest run --exclude src/config.spec.ts   # type check + unit tests, all must pass
+   sam build
+   ```
+   `src/config.spec.ts` is left out because it checks that the shipped `config.ts` still has its placeholders, so it
+   fails once your keys are in. A plain `npm test` runs everything on an unedited checkout.
+3. **Deploy** to the same stack name as before, and note the new version ARN in the outputs:
+   ```sh
+   sam deploy --region us-east-1
+   ```
+4. **Update the CloudFront behaviour:** put the new version ARN in the Lambda association, keep **Include body** ticked,
+   save, and wait for *Deployed* (3 to 5 minutes).
+5. **Verify** with section 5, then repeat on production. CAPTCHA sessions stay valid; visitors notice nothing.
+
+To roll back, put the previous version ARN back into the association.
+
+### 3.2 From 0.2.x to 1.1.0
+
 Do this on a staging distribution first, then production. Each step is safe to stop after.
 
 1. **Get the release.**
    ```sh
-   git fetch --tags && git checkout v1.0.0
+   git fetch --tags && git checkout v1.1.0
    cd integrations/cloudfront && npm ci
    ```
 2. **Carry your settings over.** Open your old `src/config.ts` next to the new one and copy: `apiKey`, `tagHash`,
    `mode`, the routing lists, `redirectLocation`, your additions to `ignorePaths`, and the whole `turnstileConfig`
    (`siteKey`, `secretKey`, `sessionSigningSecret`). Keep the new file's structure; it wires `isChallengeAnswer` and
    `restoreReferer`, which the old one did not have. Do not copy the old file over the new one.
-3. **Re-apply local changes, if any,** to `template.yaml` or the challenge page (`git diff v0.2.0 v1.0.0` shows what
+3. **Re-apply local changes, if any,** to `template.yaml` or the challenge page (`git diff v0.2.0 v1.1.0` shows what
    moved). The challenge page is neutral by design (no vendor name); keep it that way if you restyle it.
 4. **Check and build.**
    ```sh
-   npm test      # type check + unit tests, all must pass
+   npx tsc && npx vitest run --exclude src/config.spec.ts   # type check + unit tests, all must pass
    sam build
    ```
+   `src/config.spec.ts` is left out because it checks that the shipped `config.ts` still has its placeholders, so it
+   fails once your keys are in. A plain `npm test` runs everything on an unedited checkout.
 5. **Deploy the stack** to the same stack name you used before, so the new version is published on the same functions:
    ```sh
    sam deploy --region us-east-1
@@ -125,7 +163,7 @@ Do this on a staging distribution first, then production. Each step is safe to s
 
 ## 4. Compatibility and breaking changes
 
-Version 1.0.0 is a **major** release relative to 0.2.x. Nothing changes for visitors who are not challenged. For
+Version 1.1.0 has no breaking changes relative to 1.0.0. Version 1.0.0 is a **major** release relative to 0.2.x. Nothing changes for visitors who are not challenged. For
 challenged visitors and for your own infrastructure, be aware of:
 
 | Area | 0.2.x | 1.0.0 | What to check on your side |

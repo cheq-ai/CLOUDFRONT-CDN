@@ -3,6 +3,34 @@
 All notable changes to the CloudFront integration. Versions are git tags (`v1.0.0`); the version in `package.json`
 is the version you run. Upgrade instructions are in [UPGRADE.md](UPGRADE.md).
 
+## 1.1.0 — 2026-12-23
+
+Contains a **security fix**; upgrading from 1.0.0 is recommended. No configuration change is required. Steps:
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-100-to-110).
+
+### Security
+
+- **Open redirect fixed.** When a challenge answer could not be verified (verification error) or was not verified
+  (`MONITORING` mode), the redirect back to the page accepted `cheq_original_url=/\host`, which browsers read as
+  `//host`. The handler now uses the same check as the Turnstile example (`src/return-path.ts`).
+- The same redirect, and the challenge form's action, could also leave the site when the page path itself started with
+  `//` or `/\`. Leading slashes and backslashes are now reduced to one `/`.
+
+### Reliability
+
+- **Shared deadline:** RTI, the challenge verification and the logger share one limit, `maxDurationMs` (default 4000 on
+  viewer-request, 10000 on origin-request), besides their own timeouts. A custom `challenge` receives it as `deadline`.
+- **Error logging no longer holds the visitor:** the handler waits at most 250 ms for the logger (was 1 s). Errors are
+  always written to CloudWatch.
+- **Optional circuit breaker** (`circuitBreaker`, off by default): skips RTI for a while after repeated failures.
+  Requests pass unchecked while it is open.
+- A challenge answer is no longer forwarded to the origin when RTI fails or when the query contains a malformed
+  percent-encoded parameter name; the visitor is sent back to the page.
+
+### Build
+
+- `npm test` works on a fresh checkout. In 1.0.0 its type check stopped with "Cannot find module 'vitest'".
+
 ## 1.0.0 — 2026-10-30
 
 A major release: the CAPTCHA flow was reworked after a production review. Visitors who are not challenged see no

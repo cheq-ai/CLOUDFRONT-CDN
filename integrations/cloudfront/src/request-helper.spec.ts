@@ -614,6 +614,7 @@ describe('request-helper handle', () => {
             event.Records[0].cf.request,
             expect.objectContaining({ decision: expect.objectContaining({ verdict: 'suspicious' }) }),
             expect.any(Function), // addRtiResultHeader
+            expect.any(Number), // deadline
         );
         expect(result).toEqual({ status: '403', body: '<html>captcha</html>' });
         expect(event.Records[0].cf.request.headers['x-cheq-rti-result']).toBeUndefined();
@@ -796,6 +797,36 @@ describe('request-helper handle', () => {
             const result = await handle(event, RequestType.VIEWER_REQUEST) as any;
 
             expect(result.headers.location[0].value).toBe('/page?gclid=1');
+        });
+
+        describe.each(['MONITORING', 'verification error'])('the fail-open redirect never leaves the site (%s)', (path) => {
+            const failOpenLocation = async (uri: string, querystring: string) => {
+                (config as any).challenge = vi.fn().mockRejectedValue(new Error('siteverify down'));
+                (config as any).isChallengeAnswer = vi.fn().mockReturnValue(true);
+                (config as any).mode = path === 'MONITORING' ? Mode.MONITORING : Mode.BLOCKING;
+                mocks.getAction.mockReturnValue(Action.ALLOW);
+                expectError = path !== 'MONITORING';
+                const result = await handle(buildEvent(uri, 'example.com', '1.2.3.4', querystring), RequestType.VIEWER_REQUEST) as any;
+                (config as any).mode = Mode.BLOCKING;
+                expect(result.status).toBe('302');
+                return result.headers.location[0].value as string;
+            };
+            const ANSWER = 'cheq_challenge=1&cf-turnstile-response=1';
+
+            it.each(['%2F%5Cevil.com', '%2F%2Fevil.com', '%2F%09%2Fevil.com', '%5C%5Cevil.com', 'https%3A%2F%2Fevil.com', '%zz'])('cheq_original_url=%s falls back to the own path', async (value) => {
+                expect(await failOpenLocation('/', `${ANSWER}&cheq_original_url=${value}`)).toBe('/');
+            });
+
+            it.each(['//evil.com', '/\\evil.com', '///evil.com', '/\t/evil.com'])('own path %j stays on this host', async (uri) => {
+                const location = await failOpenLocation(uri, `${ANSWER}&a=1`);
+                expect(location).toBe('/evil.com?a=1');
+                expect(new URL(location, 'https://example.com').host).toBe('example.com');
+            });
+
+            it('a malformed percent-encoded parameter name does not forward the answer to the origin', async () => {
+                expect(await failOpenLocation('/page', `${ANSWER}&%zz=1&cheq_original_url=%2Fpage%3Fgclid%3D1`)).toBe('/page?gclid=1');
+                expect(await failOpenLocation('/page', `${ANSWER}&%zz=1`)).toBe('/page?%zz=1');
+            });
         });
 
         it('never runs the challenge in MONITORING: an answer is sent back to its page unverified', async () => {
@@ -1316,10 +1347,76 @@ describe('request-helper handle', () => {
         expect(await isSettled(result)).toBe(true);
     });
 
+    it('stops waiting for a slow error log after 250 ms and answers the visitor', async () => {
+        expectError = true;
+        mocks.callRTI.mockRejectedValue(new Error('rti down'));
+        mocks.loggerError.mockReturnValueOnce(deferred().promise);
+        vi.useFakeTimers();
+        try {
+            let settled = false;
+            const result = handle(buildEvent(), RequestType.VIEWER_REQUEST).finally(() => { settled = true; });
+            await vi.advanceTimersByTimeAsync(249);
+            expect(settled).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(settled).toBe(true);
+            expect(((await result) as any).uri).toBe('/page');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    // --- Shared deadline (maxDurationMs) ---
+
+    describe('shared deadline', () => {
+        afterEach(() => { delete (config as any).maxDurationMs; delete (config as any).isChallengeAnswer; vi.useRealTimers(); });
+
+        it.each([
+            ['viewer-request', RequestType.VIEWER_REQUEST, undefined, 4000],
+            ['origin-request', RequestType.ORIGIN_REQUEST, undefined, 10000],
+            ['a configured maxDurationMs', RequestType.VIEWER_REQUEST, 1500, 1500],
+        ])('%s: RTI and the challenge get what is left of it', async (_name, type, maxDurationMs, expected) => {
+            vi.useFakeTimers({ now: 1_000_000 });
+            (config as any).maxDurationMs = maxDurationMs;
+            const challenge = captchaVerdict();
+
+            await handle(buildEvent(), type);
+
+            expect(mocks.callRTI.mock.calls[0][1]).toBe(expected);
+            expect(challenge.mock.calls[0][3]).toBe(1_000_000 + expected);
+        });
+
+        it('a slow telemetry log cannot hold the request past the deadline', async () => {
+            vi.useFakeTimers();
+            (config as any).maxDurationMs = 600;
+            (config as any).telemetry = true;
+            mocks.loggerInfo.mockReturnValueOnce(deferred().promise);
+            let settled = false;
+            void handle(buildEvent(), RequestType.VIEWER_REQUEST).then(() => { settled = true; });
+            await vi.advanceTimersByTimeAsync(599);
+            expect(settled).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(settled).toBe(true);
+        });
+
+        it('a challenge answer goes back to its page when RTI fails, never to the origin', async () => {
+            expectError = true;
+            mocks.callRTI.mockRejectedValue(new Error('rti down'));
+            (config as any).challenge = vi.fn();
+            (config as any).isChallengeAnswer = vi.fn().mockReturnValue(true);
+
+            const result = await handle(buildEvent('/page', 'example.com', '1.2.3.4', 'cheq_challenge=1&cheq_original_url=%2Fpage%3Fgclid%3D1', '', { method: 'POST' }), RequestType.VIEWER_REQUEST) as any;
+
+            expect(result.status).toBe('302');
+            expect(result.headers.location[0].value).toBe('/page?gclid=1');
+        });
+    });
+
     it('telemetry reports the measured RTI duration', async () => {
         // Arrange
         (config as any).telemetry = true;
-        vi.spyOn(Date, 'now').mockReturnValueOnce(1000).mockReturnValueOnce(1250);
+        let now = 1000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        mocks.callRTI.mockImplementation(async () => { now += 250; return buildRTIResponse(); });
 
         // Act
         await handle(buildEvent(), RequestType.VIEWER_REQUEST);

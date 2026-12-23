@@ -133,6 +133,8 @@ integrations/cloudfront/
 │   ├── origin-request.ts              # Lambda@Edge entry point for origin-request trigger
 │   ├── viewer-request.ts              # Lambda@Edge entry point for viewer-request trigger
 │   ├── request-helper.ts              # Shared RTI processing logic (both lambdas call this)
+│   ├── return-path.ts                 # Same-site check for every redirect after a challenge
+│   ├── circuit-breaker.ts             # Optional: skip RTI for a while after repeated failures
 │   ├── turnstile-challenge-example.ts # Reference CAPTCHA challenge implementation (Cloudflare Turnstile)
 │   ├── request-helper.spec.ts         # Unit tests for the handler (+ the shared behavioral suite)
 │   ├── request-helper.integration.spec.ts # Shared integration suite with the real decision logic
@@ -381,6 +383,8 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `timeout` | `number` | `2000` | RTI API request timeout in milliseconds. The viewer-request Lambda has a 5-second hard limit — keep this well below 5000 for viewer-request deployments. Values around 150ms are too low for cold starts; see [Memory, CPU and Cold Starts](#memory-cpu-and-cold-starts) before choosing a value. |
+| `maxDurationMs` | `number` | `4000` viewer-request, `10000` origin-request | One time limit shared by everything the Lambda waits for in a request (RTI, challenge verification, logger). Each call also keeps its own timeout. Keep it below 5000 on viewer-request, where CloudFront stops the Lambda. |
+| `circuitBreaker` | `{ failureThreshold: number, openMs: number }` | `undefined` (off) | Skips RTI for `openMs` after `failureThreshold` failed calls in a row, so an RTI outage does not slow down every request. **Requests pass without a check while it is open**, without `x-cheq-rti-result`. Each Lambda container counts on its own. Example: `{ failureThreshold: 5, openMs: 30000 }`. |
 | `rtiServiceURI` | `string` | `'https://rti-global.cheqzone.com/defend/4.1/traffic'` | Override the RTI service endpoint. Leave `undefined` for production. Set to a dev/staging URL for testing. |
 | `rtiLoggerURI` | `string` | `'https://rtilogger.production.cheq-platform.com'` | Override the RTI logger endpoint. Leave `undefined` for production. |
 
@@ -390,7 +394,7 @@ This one seems less important for rti v4 and kept in case it will be needed.
 |-------|------|---------|-------------|
 | `debug` | `boolean` | `false` | Enables verbose `console.log` output: full CloudFront event, RTI request payload, RTI response, determined action, and action strategy. These appear in CloudWatch Logs. **Disable in production** — logs contain full request data. |
 | `telemetry` | `boolean` | — | Required. When `true`, sends RTI request duration (`rti_duration: {ms}`) to the logger endpoint after each RTI call. The handler waits for it (up to 1,000ms), so keep it `false` unless you are measuring. See [Telemetry](#telemetry). |
-| `logErrors` | `boolean` | `true` | When `true`, errors caught while handling a request (including challenge errors) are sent to the logger endpoint. Set to `false` to stop sending them; they are still written to `console.error` (CloudWatch Logs). |
+| `logErrors` | `boolean` | `true` | When `true`, errors caught while handling a request (including challenge errors) are sent to the logger endpoint. Set to `false` to stop sending them; they are still written to `console.error` (CloudWatch Logs). The handler waits at most 250ms for this call, so during an outage some of these copies can be lost; CloudWatch has all of them. |
 
 ### Complete Config Example
 
@@ -712,7 +716,7 @@ These numbers show that the network cost is the same for both clients and the di
 - Switching to `node:https` removes most of the client's cold-start cost, but the connection setup (DNS, TCP, TLS) remains. At ~1.2 s per cold call in our measurement, a 1,500ms timeout leaves little margin, so edge regions far from the RTI endpoint may still time out on cold starts.
 - Use the `rti_duration` telemetry (sent to the CHEQ logger endpoint, not to CloudWatch) and CloudWatch `REPORT` lines (an `Init Duration` field marks a cold start) to see how often your deployment hits this.
 
-**The logger call adds to the same request.** The handler waits for the RTI logger before it answers the viewer: on every error (unless `logErrors` is `false`), and after every RTI call when `telemetry` is on. On a cold container this is a second new TLS connection, to a different host. The logger therefore also uses `node:https` (`RTIHttpsLoggerService`) and gives up after 1,000ms, so a slow logger cannot push the request past the 5 s viewer-request limit. Up to two log calls can be awaited in one request (telemetry after the RTI call, then an error log if anything later fails, e.g. the challenge), so the worst case is about `config.timeout` + 2 × 1,000ms, plus the challenge's own time. Keep `config.timeout` at or below about 2,500ms for viewer-request. A log that times out is written to CloudWatch (`rti logger api error (continue running): ...`) and dropped. The logger endpoint also closes idle connections after 60s, so its connections are closed after 50s like the RTI ones.
+**The logger call adds to the same request.** With `telemetry` on, the handler waits for the log after every RTI call (up to 1,000ms). For errors it waits at most 250ms: the full error is always in CloudWatch, and the copy to the logger may finish when the container handles its next request, or be lost. On a cold container a log is a second new TLS connection, to a different host, so the logger also uses `node:https` (`RTIHttpsLoggerService`). All of it, including the challenge verification, ends within `maxDurationMs` (4,000ms by default on viewer-request). A log that times out is written to CloudWatch (`rti logger api error (continue running): ...`) and dropped. The logger endpoint also closes idle connections after 60s, so its connections are closed after 50s like the RTI ones.
 
 #### Reused connections
 
@@ -1150,9 +1154,9 @@ For every request forwarded after an RTI verdict (ALLOW, a waived CAPTCHA, or a 
 
 **Symptom:** CloudWatch shows `Task timed out after X seconds`.
 
-**Cause:** The whole handler took longer than the Lambda limit (5 s for viewer-request, 30 s for origin-request). A slow RTI call alone does not cause this: it is aborted after `config.timeout` and the request passes through. The handler's time is `config.timeout` + up to 1,000ms per awaited logger call (telemetry, errors) + the challenge's own time. The Turnstile example verifies tokens with global `fetch` and **no timeout**, so a slow siteverify is not bounded, and the first verification in a cold container also pays the `fetch` (undici) load cost.
+**Cause:** The whole handler took longer than the Lambda limit (5 s for viewer-request, 30 s for origin-request). The calls the handler makes share one limit, `maxDurationMs`, so a slow RTI, siteverify or logger call does not cause this by default. Check for a `maxDurationMs` of 5000 or more on viewer-request, or a custom `challenge` that ignores its `deadline` argument.
 
-**Fix:** When `config.timeout` is not set, the RTI call times out after 2000ms. Increase it if your network latency to the RTI endpoint is higher. For viewer-request, keep it at or below about 2,500ms so the RTI call, two logger calls (1,000ms each) and the challenge fit in the 5 s limit. Use the origin-request approach if you need more time. If you use the Turnstile example on viewer-request, add a timeout to its siteverify call (e.g. `signal: AbortSignal.timeout(1000)`). Consider checking `rti_duration` logs to understand your P99 latency.
+**Fix:** Keep `maxDurationMs` at or below about 4,000ms on viewer-request, and end every network call in a custom `challenge` before `deadline`. Use the origin-request approach if you need more time. Consider checking `rti_duration` logs to understand your P99 latency.
 
 ### RTI call aborted due to timeout
 

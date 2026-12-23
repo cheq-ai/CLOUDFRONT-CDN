@@ -12,7 +12,7 @@ export class RTIService extends RTIServiceBase {
         super(config, defaultTimeout);
     }
 
-    protected async send(body: string): Promise<RTIRawResponse> {
+    protected async send(body: string, timeoutMs: number): Promise<RTIRawResponse> {
         const response = await fetch(this.url, {
             method: "POST",
             headers: {
@@ -20,7 +20,7 @@ export class RTIService extends RTIServiceBase {
             },
             body,
             // @ts-ignore
-            signal: AbortSignal.timeout(this.rtiTimeout),
+            signal: AbortSignal.timeout(timeoutMs),
         });
 
         return { status: response.status, body: await response.text() };

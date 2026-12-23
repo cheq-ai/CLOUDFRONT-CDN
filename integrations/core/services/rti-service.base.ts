@@ -25,9 +25,9 @@ export abstract class RTIServiceBase implements IRTIService {
         this.url = this.config.rtiServiceURI || "https://rti-global.cheqzone.com/defend/4.1/traffic";
     }
 
-    public async callRTI(payload: RTIRequest): Promise<RTIResponse> {
+    public async callRTI(payload: RTIRequest, timeoutMs?: number): Promise<RTIResponse> {
         try {
-            const { status, body } = await this.send(JSON.stringify(payload));
+            const { status, body } = await this.send(JSON.stringify(payload), Math.min(this.rtiTimeout, timeoutMs ?? this.rtiTimeout));
 
             if (status >= 400) {
                 throw new Error(`Invalid RTI request, response code: ${status}, body: ${body}`);
@@ -41,7 +41,8 @@ export abstract class RTIServiceBase implements IRTIService {
 
     /**
      * POST the serialized payload to {@link url} as JSON and resolve with the status and full body text.
-     * Must reject if the whole call (connect, send, read body) takes longer than {@link rtiTimeout}.
+     * Must reject if the whole call (connect, send, read body) takes longer than `timeoutMs`
+     * ({@link rtiTimeout}, or less when the caller has less time left).
      */
-    protected abstract send(body: string): Promise<RTIRawResponse>;
+    protected abstract send(body: string, timeoutMs: number): Promise<RTIRawResponse>;
 }

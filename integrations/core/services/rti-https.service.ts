@@ -21,7 +21,7 @@ export class RTIHttpsService extends RTIServiceBase {
         this.client = new HttpsClient(this.url, idleSocketTimeoutMs);
     }
 
-    protected send(body: string): Promise<RTIRawResponse> {
-        return this.client.post(body, this.rtiTimeout);
+    protected send(body: string, timeoutMs: number): Promise<RTIRawResponse> {
+        return this.client.post(body, timeoutMs);
     }
 }

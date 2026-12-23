@@ -4,6 +4,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { RTIResponse } from "../../core/models/rti-response.model";
 import { HttpsClient } from "../../core/services/https-client";
 import type { CloudfrontConfig } from "./config";
+import { queryPairName, safeReturnPath, sameSitePath } from "./return-path";
 
 /** Settings for the example Turnstile challenge, set in config.ts. */
 export interface TurnstileSettings {
@@ -36,25 +37,6 @@ export interface TurnstileSettings {
 }
 
 const isPlaceholder = (value: string | undefined): boolean => !value || value.trim() === "" || value.trim() === "REPLACE_ME";
-
-/**
- * Accepts `cheq_original_url` only when it is a same-site absolute path (a fragment at the end is fine) (as Akamai's reCAPTCHA challenge does).
- * It arrives as a query parameter, so any link can carry any value. Reflected into `Location` it would turn a
- * PASSED challenge into an open redirect: a strong phishing tool, since the victim really did just prove they
- * are human on the genuine site. `//host` and `/\host` are rejected too: browsers read both as protocol-relative.
- * Returns undefined so the caller falls back to the request URI.
- */
-function safeReturnPath(raw: string | null | undefined): string | undefined {
-    if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
-        return undefined;
-    }
-    // Browsers strip tab, CR and LF from a URL before parsing it, so "/\t/evil.com" becomes "//evil.com"
-    // (protocol-relative). Reject every control character instead of stripping it.
-    if (/[\u0000-\u001f\u007f]/.test(raw)) {
-        return undefined;
-    }
-    return raw;
-}
 
 const DEFAULT_SESSION_TTL_SECONDS = 300;
 
@@ -116,7 +98,7 @@ export function createTurnstileChallenge(settings: TurnstileSettings): Pick<Clou
     }
     const resolved: TurnstileSettings = ttlValid ? settings : { ...settings, sessionTtlSeconds: DEFAULT_SESSION_TTL_SECONDS };
     return {
-        challenge: (request, response, addRtiResultHeader) => turnstileChallengeExample(resolved, request, response, addRtiResultHeader),
+        challenge: (request, response, addRtiResultHeader, deadline) => turnstileChallengeExample(resolved, request, response, addRtiResultHeader, deadline),
         validateChallenge: (request, isDebug) => turnstileValidateChallengeExample(resolved, request, isDebug),
         isChallengeAnswer: isTurnstileAnswer,
         restoreReferer: restoreOriginalReferer,
@@ -217,12 +199,6 @@ export function restoreOriginalReferer(request: CloudFrontRequest): boolean {
     return true;
 }
 
-// The name of a raw "name=value" query pair, decoded; the raw name when it is not valid percent-encoding.
-const queryPairName = (pair: string): string => {
-    const name = pair.split("=")[0];
-    try { return decodeURIComponent(name.replace(/\+/g, " ")); } catch { return name; }
-};
-
 /**
  * The request path with its query string exactly as the visitor sent it (percent-encoding, `+`, duplicate names and
  * order untouched), minus the challenge's own parameters. Re-serialising through URLSearchParams would re-encode
@@ -288,9 +264,11 @@ const allowedHostnamesOf = (settings: TurnstileSettings): string[] | undefined =
 type SiteverifyResult = { success: boolean; hostname?: string; action?: string; "error-codes"?: string[] };
 
 /** Calls Cloudflare siteverify. Throws on a network error, a timeout, a non-2xx answer or a body that is not JSON. */
-async function siteverify(settings: TurnstileSettings, token: string, clientIp: string): Promise<SiteverifyResult> {
+async function siteverify(settings: TurnstileSettings, token: string, clientIp: string, deadline?: number): Promise<SiteverifyResult> {
+    // Never longer than the time the handler has left.
+    const timeoutMs = Math.max(0, Math.min(SITEVERIFY_TIMEOUT_MS, (deadline ?? Infinity) - Date.now()));
     // siteverify accepts a JSON body as well as a form; HttpsClient posts JSON.
-    const res = await getSiteverifyClient().post(JSON.stringify({ secret: settings.secretKey, response: token, remoteip: clientIp }), SITEVERIFY_TIMEOUT_MS);
+    const res = await getSiteverifyClient().post(JSON.stringify({ secret: settings.secretKey, response: token, remoteip: clientIp }), timeoutMs);
     if (res.status < 200 || res.status >= 300) {
         throw new Error(`siteverify answered HTTP ${res.status}`);
     }
@@ -312,7 +290,9 @@ function challengePage(settings: TurnstileSettings, uri: string, returnPath: str
     const errorMessage = options.errorMessage;
     // A POST form is marked in the action query and also carries the return URL there, so both survive a missing body.
     // A GET form must have no query in its action: the browser replaces it with the fields.
-    const formAction = method === "POST" ? `${uri}?${PARAM_ANSWER_MARKER}=1&${PARAM_ORIGINAL_URL}=${encodeURIComponent(returnPath)}` : uri;
+    // sameSitePath: for a page at "//host" the form would otherwise post the token to that host.
+    const actionPath = sameSitePath(uri);
+    const formAction = method === "POST" ? `${actionPath}?${PARAM_ANSWER_MARKER}=1&${PARAM_ORIGINAL_URL}=${encodeURIComponent(returnPath)}` : actionPath;
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -522,7 +502,7 @@ function challengePage(settings: TurnstileSettings, uri: string, returnPath: str
     };
 }
 
-const turnstileChallengeExample = async (settings: TurnstileSettings, request: CloudFrontRequest, response: RTIResponse, addRtiResultHeader?: (headers: CloudFrontHeaders) => void): Promise<CloudFrontRequestResult | CloudFrontResponseResult> => {
+const turnstileChallengeExample = async (settings: TurnstileSettings, request: CloudFrontRequest, response: RTIResponse, addRtiResultHeader?: (headers: CloudFrontHeaders) => void, deadline?: number): Promise<CloudFrontRequestResult | CloudFrontResponseResult> => {
     const ttl = settings.sessionTtlSeconds;
     // "cf-turnstile-response" is not set by this code: once the visitor solves the challenge, the Turnstile widget
     // (api.js) injects a hidden input with this name into the enclosing <form>. The form submits by POST (body) or,
@@ -533,7 +513,7 @@ const turnstileChallengeExample = async (settings: TurnstileSettings, request: C
         // IncludeBody is off on the Lambda@Edge association, so the token never reached us. Let the visitor through
         // with a GET form instead of looping, and make the misconfiguration visible in the logs.
         console.error(`[turnstile] a POSTed challenge answer arrived without a body: enable IncludeBody on the Lambda@Edge association, or set submitMethod: "GET"`);
-        return challengePage(settings, request.uri, safeReturnPath(answer.originalUrl) ?? pathWithQuery(request), response.ids.rayId, { errorMessage: "Please verify once more.", method: "GET" });
+        return challengePage(settings, request.uri, safeReturnPath(answer.originalUrl) ?? sameSitePath(pathWithQuery(request)), response.ids.rayId, { errorMessage: "Please verify once more.", method: "GET" });
     }
 
     if (!answer.token) {
@@ -541,7 +521,7 @@ const turnstileChallengeExample = async (settings: TurnstileSettings, request: C
         // An answer that lost its token (widget reset before submit, empty POST) keeps the return URL it carried.
         // Only the interrupted request itself has the visitor's Referer; an answer's Referer is the challenge page.
         const originalReferer = isTurnstileAnswer(request) ? undefined : originalRefererOf(request);
-        return challengePage(settings, request.uri, safeReturnPath(answer.originalUrl) ?? pathWithQuery(request), response.ids.rayId, { originalReferer });
+        return challengePage(settings, request.uri, safeReturnPath(answer.originalUrl) ?? sameSitePath(pathWithQuery(request)), response.ids.rayId, { originalReferer });
     }
 
     // Redirect back to where the visitor was, on THIS site. The host comes from the request (CloudFront only
@@ -549,10 +529,10 @@ const turnstileChallengeExample = async (settings: TurnstileSettings, request: C
     // (see safeReturnPath). Without a Host header the Location stays relative, which the browser resolves
     // against the current site.
     const host = request.headers["host"]?.[0]?.value;
-    const returnPath = safeReturnPath(answer.originalUrl) ?? pathWithQuery(request);
+    const returnPath = safeReturnPath(answer.originalUrl) ?? sameSitePath(pathWithQuery(request));
 
     // A network error, timeout or bad answer from siteverify throws: the handler fails open (forwards the request).
-    const result = await siteverify(settings, answer.token, request.clientIp);
+    const result = await siteverify(settings, answer.token, request.clientIp, deadline);
     // The token must come from OUR widget (action) on OUR site (hostname), not just be valid somewhere. Cloudflare
     // reports the hostname the widget was solved on: it must be in the allow-list when one is configured, else equal
     // the request Host (see TurnstileSettings.allowedHostnames for the origin-request case).

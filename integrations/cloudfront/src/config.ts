@@ -4,6 +4,7 @@ import { Config } from '../../core/models/config.interface';
 import { RTIResponse } from '../../core/models/rti-response.model';
 import { Mode } from '../../core/models/mode.model';
 import { createTurnstileChallenge } from './turnstile-challenge-example';
+import { CircuitBreakerSettings } from './circuit-breaker';
 
 /**
  * See {@link https://cheq-ai.github.io/cheq-rti-client-core-js/interfaces/Config.html | Config}
@@ -17,11 +18,13 @@ export interface CloudfrontConfig extends Config {
      * @param addRtiResultHeader sets `x-cheq-rti-result` (the verdict that triggered the challenge) on the
      *   headers you pass it. Optional to use: call it on the responses that should carry the verdict.
      *   The example calls it only on the 302 after a solved challenge.
+     * @param deadline when the handler must have answered (epoch ms, see `maxDurationMs`). End network calls before it.
      */
     challenge?: (
         request: CloudFrontRequest,
         response: RTIResponse,
         addRtiResultHeader?: (headers: CloudFrontHeaders) => void,
+        deadline?: number,
     ) => Promise<CloudFrontRequestResult | CloudFrontResponseResult>;
 
     /**
@@ -49,6 +52,20 @@ export interface CloudfrontConfig extends Config {
      * @param request
      */
     restoreReferer?: (request: CloudFrontRequest) => void;
+
+    /**
+     * Time limit in ms for everything the Lambda waits for in one request: RTI, the challenge verification and the
+     * logger share it, each also keeping its own timeout. Default: 4000 on viewer-request (CloudFront stops the Lambda
+     * at 5000) and 10000 on origin-request.
+     */
+    maxDurationMs?: number;
+
+    /**
+     * Optional, off by default. Skips RTI for `openMs` after `failureThreshold` failed calls in a row, so an RTI outage
+     * does not slow down every request. Requests pass WITHOUT a check while it is open.
+     * Example: `{ failureThreshold: 5, openMs: 30000 }`
+     */
+    circuitBreaker?: CircuitBreakerSettings;
 
     /**
      * The list of headers to keep in the request that will be sent to RTI. 
