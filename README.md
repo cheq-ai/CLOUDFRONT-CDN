@@ -21,8 +21,8 @@ The version in `integrations/cloudfront/package.json` is the version you run. To
 
 ```sh
 git fetch --tags
-git diff v1.0.0 v1.1.0 -- integrations/     # review what changed
-git checkout v1.1.0                          # or download the release archive
+git diff v1.0.0 v1.2.0 -- integrations/     # review what changed
+git checkout v1.2.0                          # or download the release archive
 ```
 
 Rolling back is checking out the previous tag and redeploying.

@@ -319,6 +319,26 @@ All configuration lives in [`src/config.ts`](src/config.ts) as a single exported
 | `mode` | `Mode` | `Mode.MONITORING` = observe only (no blocking). `Mode.BLOCKING` = enforce actions. Start with MONITORING to validate traffic patterns before enforcing. |
 
 
+### Edge signals (Custom Param 3 and 4)
+
+Scraping services often send headers that do not fit the browser they claim to be. The Lambda compares them and sends two
+values with every RTI request. **They change nothing by themselves:** a policy in **Defend → Policy Management** decides.
+
+| Policy field | Value |
+|---|---|
+| Custom Param 3 | The visitor's JA4, or `none`. CloudFront provides the JA4 on **origin-request** only |
+| Custom Param 4 | `edge_suspicious` when a check matched, otherwise `none` |
+
+What is compared: a `Referer` on a request that says it has no source page (`sec-fetch-site: none`), and Chromium-only
+`Accept` types, client hints or TLS fingerprint under a Firefox or Safari user agent, an `Accept` header that the claimed
+Chrome version no longer sends, and a browser without Brotli support. Crawlers that identify themselves in the user agent,
+such as Googlebot, are never marked. A missing header never counts, so on origin-request only the headers in the origin
+request policy are used; the shipped policies do not include `sec-fetch-site` or `sec-ch-ua`, and Brotli is checked on
+viewer-request only.
+
+To use it, add a policy *Custom Param 4 equals `edge_suspicious`* with the result **Suspicious** (a CAPTCHA by default). Do
+not block on it: a few real visitors also match. Set `edgeSignals: false` to stop sending both values.
+
 ### Action Routing
 
 These determine which traffic classification triggers which action. All fields accept arrays of numeric codes from the RTI response.
@@ -386,6 +406,7 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | `timeout` | `number` | `2000` | RTI API request timeout in milliseconds. The viewer-request Lambda has a 5-second hard limit — keep this well below 5000 for viewer-request deployments. Values around 150ms are too low for cold starts; see [Memory, CPU and Cold Starts](#memory-cpu-and-cold-starts) before choosing a value. |
 | `maxDurationMs` | `number` | `4000` viewer-request, `10000` origin-request | One time limit shared by everything the Lambda waits for in a request (RTI, challenge verification, logger). Each call also keeps its own timeout. Keep it below 5000 on viewer-request, where CloudFront stops the Lambda. |
 | `circuitBreaker` | `{ failureThreshold: number, openMs: number }` | `undefined` (off) | Skips RTI for `openMs` after `failureThreshold` failed calls in a row, so an RTI outage does not slow down every request. **Requests pass without a check while it is open**, without `x-cheq-rti-result`. Each Lambda container counts on its own. Example: `{ failureThreshold: 5, openMs: 30000 }`. |
+| `edgeSignals` | `boolean` | `true` | Sends the visitor's JA4 as Custom Param 3 and `edge_suspicious` as Custom Param 4 when the request headers contradict each other. See [Edge signals](#edge-signals-custom-param-3-and-4). |
 | `rtiServiceURI` | `string` | `'https://rti-global.cheqzone.com/defend/4.1/traffic'` | Override the RTI service endpoint. Leave `undefined` for production. Set to a dev/staging URL for testing. |
 | `rtiLoggerURI` | `string` | `'https://rtilogger.production.cheq-platform.com'` | Override the RTI logger endpoint. Leave `undefined` for production. |
 

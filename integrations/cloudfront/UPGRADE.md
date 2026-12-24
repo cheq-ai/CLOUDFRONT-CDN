@@ -1,6 +1,6 @@
 # Upgrade and migration guide
 
-How to move an existing CloudFront integration to version **1.1.1**, what has to be configured in AWS and in
+How to move an existing CloudFront integration to version **1.2.0**, what has to be configured in AWS and in
 `src/config.ts`, what changed in a way you can notice, and how to check the result.
 
 Contents
@@ -19,15 +19,15 @@ Contents
 | You have | Signs | Upgrade path |
 |---|---|---|
 | **0.2.x** (any copy delivered before this repository) | `package.json` says `0.2.0`; the challenge form in `src/turnstile-challenge-example.ts` is `method="GET"` with the field names `original_url` and `request_id` | Section 3, all steps |
-| **1.0.0** or **1.1.0** | `package.json` says `1.0.0` or `1.1.0`; `CHANGELOG.md` present | [Section 3.1](#31-from-10x-or-110-to-111) only. Recommended: 1.1.0 and 1.1.1 contain security fixes |
-| **1.1.1** | `package.json` says `1.1.1` | Nothing to do |
+| **1.0.0**, **1.1.0** or **1.1.1** | `package.json` says so; `CHANGELOG.md` present | [Section 3.1](#31-from-10x-or-11x-to-120) only. Recommended: 1.1.0 and 1.1.1 contain security fixes |
+| **1.2.0** | `package.json` says `1.2.0` | Nothing to do |
 
 Every release is a git tag. To see exactly what changed between your version and the target:
 
 ```sh
 git fetch --tags
-git diff v1.0.0 v1.1.1 --stat -- integrations/      # replace v1.0.0 by the version you run
-git diff v1.0.0 v1.1.1 -- integrations/cloudfront/src/config.ts
+git diff v1.0.0 v1.2.0 --stat -- integrations/      # replace v1.0.0 by the version you run
+git diff v1.0.0 v1.2.0 -- integrations/cloudfront/src/config.ts
 ```
 
 Files you may have edited locally and must diff before copying over: `src/config.ts` (your keys and routing),
@@ -73,6 +73,7 @@ Files you may have edited locally and must diff before copying over: `src/config
 | `timeout` | `2000` | RTI call timeout in ms. Do not go below 1500 |
 | `maxDurationMs` | leave unset (4000 on viewer-request, 10000 on origin-request) | 1.1.0. One time limit for everything the Lambda waits for in a request. Keep it below 5000 on viewer-request |
 | `circuitBreaker` | leave unset (off) | 1.1.0. Example: `{ failureThreshold: 5, openMs: 30000 }`. Requests pass unchecked while it is open |
+| `edgeSignals` | leave unset (on) | 1.2.0. Sends Custom Param 3 and 4 for your policies; no effect without a policy. README, *Edge signals* |
 | `keepHeadersNames` | `[]` (all headers) | What RTI receives |
 | `debug` | `false` in production | Debug logs every decision to CloudWatch |
 | `logErrors` | `true` | Sends caught errors to the CHEQ logger as well as CloudWatch |
@@ -92,7 +93,7 @@ Files you may have edited locally and must diff before copying over: `src/config
 
 ## 3. Migration steps
 
-### 3.1 From 1.0.x or 1.1.0 to 1.1.1
+### 3.1 From 1.0.x or 1.1.x to 1.2.0
 
 Your `config.ts` values, `template.yaml`, the CloudFront behaviour and Turnstile stay as they are. Do staging first.
 
@@ -100,11 +101,11 @@ Your `config.ts` values, `template.yaml`, the CloudFront behaviour and Turnstile
    the two versions. Your keys and settings are kept.
    ```sh
    git fetch https://github.com/cheq-ai/CLOUDFRONT-CDN.git --tags
-   git diff --binary v1.0.0 v1.1.1 | git apply      # from 1.1.0: v1.1.0 in place of v1.0.0
+   git diff --binary v1.0.0 v1.2.0 | git apply      # replace v1.0.0 by the version you run
    ```
    If a file you changed yourself does not apply, `git apply` changes nothing and names the file. Without git, download
    the release archive and copy your values into its `src/config.ts`.
-2. **Check and build.** `package.json` must now say `1.1.1`.
+2. **Check and build.** `package.json` must now say `1.2.0`.
    ```sh
    cd integrations/cloudfront
    npm ci
@@ -123,20 +124,20 @@ Your `config.ts` values, `template.yaml`, the CloudFront behaviour and Turnstile
 
 To roll back, put the previous version ARN back into the association.
 
-### 3.2 From 0.2.x to 1.1.1
+### 3.2 From 0.2.x to 1.2.0
 
 Do this on a staging distribution first, then production. Each step is safe to stop after.
 
 1. **Get the release.**
    ```sh
-   git fetch --tags && git checkout v1.1.1
+   git fetch --tags && git checkout v1.2.0
    cd integrations/cloudfront && npm ci
    ```
 2. **Carry your settings over.** Open your old `src/config.ts` next to the new one and copy: `apiKey`, `tagHash`,
    `mode`, the routing lists, `redirectLocation`, your additions to `ignorePaths`, and the whole `turnstileConfig`
    (`siteKey`, `secretKey`, `sessionSigningSecret`). Keep the new file's structure; it wires `isChallengeAnswer` and
    `restoreReferer`, which the old one did not have. Do not copy the old file over the new one.
-3. **Re-apply local changes, if any,** to `template.yaml` or the challenge page (`git diff v0.2.0 v1.1.1` shows what
+3. **Re-apply local changes, if any,** to `template.yaml` or the challenge page (`git diff v0.2.0 v1.2.0` shows what
    moved). The challenge page is neutral by design (no vendor name); keep it that way if you restyle it.
 4. **Check and build.**
    ```sh
@@ -163,7 +164,7 @@ Do this on a staging distribution first, then production. Each step is safe to s
 
 ## 4. Compatibility and breaking changes
 
-Versions 1.1.0 and 1.1.1 have no breaking changes relative to 1.0.0. Two behaviours to know: `ignorePaths` no longer applies to paths with `;`, `..`, `//`, a backslash or encoded separators (they are checked by RTI), and the carried Referer is restored on `GET` and `HEAD` only. Version 1.0.0 is a **major** release relative to 0.2.x. Nothing changes for visitors who are not challenged. For
+Versions 1.1.0, 1.1.1 and 1.2.0 have no breaking changes relative to 1.0.0. Two behaviours to know: `ignorePaths` no longer applies to paths with `;`, `..`, `//`, a backslash or encoded separators (they are checked by RTI), and the carried Referer is restored on `GET` and `HEAD` only. Version 1.0.0 is a **major** release relative to 0.2.x. Nothing changes for visitors who are not challenged. For
 challenged visitors and for your own infrastructure, be aware of:
 
 | Area | 0.2.x | 1.0.0 | What to check on your side |

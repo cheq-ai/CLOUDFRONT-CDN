@@ -68,6 +68,14 @@ export interface CloudfrontConfig extends Config {
     circuitBreaker?: CircuitBreakerSettings;
 
     /**
+     * On by default. Sends two extra values that can be used in Defend → Policy Management:
+     * - Custom Param 3: the visitor's JA4 (`none` when CloudFront does not provide it, always on viewer-request)
+     * - Custom Param 4: `edge_suspicious` when the request headers contradict each other, otherwise `none`
+     * They change nothing until a policy uses them. Set to `false` to stop sending them.
+     */
+    edgeSignals?: boolean;
+
+    /**
      * The list of headers to keep in the request that will be sent to RTI. 
      * This is optional and can be used to reduce the size of the request if there are many headers that are not needed. 
      * If not provided (meaning empty array, null or undefined are not allowed), all headers will be kept.

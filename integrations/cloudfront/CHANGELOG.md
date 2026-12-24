@@ -3,10 +3,22 @@
 All notable changes to the CloudFront integration. Versions are git tags (`v1.0.0`); the version in `package.json`
 is the version you run. Upgrade instructions are in [UPGRADE.md](UPGRADE.md).
 
+## 1.2.0 — 2026-12-24
+
+No configuration change is required, and no visitor is treated differently until you add a policy. Steps:
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
+
+### Detection
+
+- **Edge signals for policies.** Every RTI request now carries the visitor's JA4 as Custom Param 3 (origin-request only,
+  otherwise `none`) and, as Custom Param 4, `edge_suspicious` when the request headers contradict the browser they claim
+  to come from (otherwise `none`). Use them in Defend → Policy Management. `edgeSignals: false` turns this off. See
+  *Edge signals* in the README.
+
 ## 1.1.1 — 2026-12-23
 
 Hardening after a security review of 1.1.0. No configuration change. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-110-to-111).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
 
 ### Security
 
@@ -26,7 +38,7 @@ Hardening after a security review of 1.1.0. No configuration change. Steps:
 ## 1.1.0 — 2026-12-23
 
 Contains a **security fix**; upgrading from 1.0.0 is recommended. No configuration change is required. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-110-to-111).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
 
 ### Security
 

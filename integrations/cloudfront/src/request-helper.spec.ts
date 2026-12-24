@@ -1443,6 +1443,49 @@ describe('request-helper handle', () => {
         expect(payload.customId2).toBe('req-123');
     });
 
+    describe('edge signals (customId3 and customId4)', () => {
+        const JA4 = 'cloudfront-viewer-ja4-fingerprint';
+        const set = (event: any, name: string, value: string) => { event.Records[0].cf.request.headers[name] = [{ key: name, value }]; };
+        const sent = () => mocks.callRTI.mock.calls[0][0];
+
+        afterEach(() => { delete (config as any).edgeSignals; });
+
+        it('always sends both, "none" when there is no JA4 and no contradiction', async () => {
+            await handle(buildEvent(), RequestType.VIEWER_REQUEST);
+            expect(sent().customId3).toBe('none');
+            expect(sent().customId4).toBe('none');
+        });
+
+        it('sends the JA4 and edge_suspicious, and leaves the decision to the RTI verdict', async () => {
+            const event = buildEvent();
+            set(event, JA4, 't13d1516h2_8daaf6152771_aaaaaaaaaaaa');
+            set(event, 'user-agent', 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0');
+            const result = await handle(event, RequestType.ORIGIN_REQUEST);
+            expect(sent().customId3).toBe('t13d1516h2_8daaf6152771_aaaaaaaaaaaa');
+            expect(sent().customId4).toBe('edge_suspicious');
+            expect(result).toBe(event.Records[0].cf.request);
+        });
+
+        it('checks the headers as the browser sent them, before the Referer is restored', async () => {
+            const event = buildEvent();
+            set(event, 'sec-fetch-site', 'none');
+            delete (event.Records[0].cf.request.headers as any).referer;
+            mocks.restoreReferer.mockImplementation((request: any) => { request.headers.referer = [{ key: 'Referer', value: 'https://www.example.com/' }]; });
+            (config as any).restoreReferer = mocks.restoreReferer;
+            await handle(event, RequestType.VIEWER_REQUEST);
+            expect(sent().endUserParams.headers.referer).toBe('https://www.example.com/');
+            expect(sent().customId4).toBe('none');
+            mocks.restoreReferer.mockImplementation(() => undefined);
+        });
+
+        it('sends neither when edgeSignals is false', async () => {
+            (config as any).edgeSignals = false;
+            await handle(buildEvent(), RequestType.VIEWER_REQUEST);
+            expect(sent()).not.toHaveProperty('customId3');
+            expect(sent()).not.toHaveProperty('customId4');
+        });
+    });
+
     it('asks getEventType with the pathname and method and sends the result as customId1', async () => {
         // Arrange
         mocks.getEventType.mockReturnValueOnce('purchase');

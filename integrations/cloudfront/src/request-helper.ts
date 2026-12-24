@@ -15,6 +15,7 @@ import { Mode } from '../../core/models/mode.model';
 import { asLocation, isAmbiguousPath, queryPairName, safeReturnPath, sameSitePath } from './return-path';
 import { stringifyForLog } from './log-redaction';
 import { CircuitBreaker } from './circuit-breaker';
+import { EDGE_SUSPICIOUS, NO_SIGNAL, findEdgeSignals, getJa4 } from './edge-signals';
 
 export enum RequestType {
   VIEWER_REQUEST,
@@ -68,6 +69,9 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             return passUnchecked(cfRequest);
         }
 
+        // Before restoreReferer: the checks need the headers exactly as the browser sent them.
+        const edgeSignals = config.edgeSignals === false ? undefined : findEdgeSignals(cfRequest.headers, requestType === RequestType.VIEWER_REQUEST);
+
         // A visitor coming back from a solved challenge: put the Referer of the request that was challenged back
         // in place (the browser can only send the challenge page, or nothing) before RTI and the origin see it.
         config.restoreReferer?.(cfRequest);
@@ -97,6 +101,16 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             pvidCookie: pvidCookie, // Relevant for API version 4.0 and above
             sCookie: sCookie,       // Relevant for API version 4.1 and above
         };
+
+        // Shown as Custom Param 3 and 4 in Policy Management. Both are always sent: when customId3 is missing, the value
+        // of customId4 is stored as Custom Param 3 and a policy on Custom Param 4 does not match.
+        if (edgeSignals !== undefined) {
+            payload.customId3 = getJa4(cfRequest.headers) || NO_SIGNAL;
+            payload.customId4 = edgeSignals.length > 0 ? EDGE_SUSPICIOUS : NO_SIGNAL;
+            if (isDebugEnabled) {
+                console.log(`edge signals: ${edgeSignals.join(", ") || NO_SIGNAL}`);
+            }
+        }
 
         // Add JA3 and JA4 fingerprints if available. 
         // These headers are injected by CloudFront at the viewer request stage, 
