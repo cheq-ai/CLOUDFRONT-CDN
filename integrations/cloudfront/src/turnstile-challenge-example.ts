@@ -4,7 +4,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { RTIResponse } from "../../core/models/rti-response.model";
 import { HttpsClient } from "../../core/services/https-client";
 import type { CloudfrontConfig } from "./config";
-import { queryPairName, safeReturnPath, sameSitePath } from "./return-path";
+import { asLocation, queryPairName, safeReturnPath, sameSitePath, wellFormed } from "./return-path";
 
 /** Settings for the example Turnstile challenge, set in config.ts. */
 export interface TurnstileSettings {
@@ -156,7 +156,7 @@ const MAX_REFERER_COOKIE_LENGTH = 3800;
 
 /** An absolute http(s) URL without whitespace or control characters, at most MAX_REFERER_LENGTH; else undefined. */
 const validReferer = (value: string | undefined): string | undefined =>
-    value !== undefined && value.length <= MAX_REFERER_LENGTH && /^https?:\/\/[^\s\u0000-\u001f\u007f]+$/i.test(value) ? value : undefined;
+    value !== undefined && value.length <= MAX_REFERER_LENGTH && value === wellFormed(value) && /^https?:\/\/[^\s\u0000-\u001f\u007f]+$/i.test(value) ? value : undefined;
 
 /** The Referer header of the request, when it is a usable URL. */
 const originalRefererOf = (request: CloudFrontRequest): string | undefined => validReferer(request.headers["referer"]?.[0]?.value);
@@ -185,9 +185,12 @@ function refererCookieOf(request: CloudFrontRequest): { path: string; referer: s
  * Puts the Referer of the request that was challenged back on the request that follows the challenge, so RTI and the
  * origin see where the visitor really came from. Applies only to the URL the challenge was served for (carried in
  * `_cq_ref`), and only when the request has no Referer or names the page itself (which is what a browser sends after
- * the challenge, or on a reload). A Referer from another page is left alone. Returns whether the header was set.
+ * the challenge, or on a reload). A Referer from another page is left alone, and so is every request that is not a
+ * GET or HEAD. Returns whether the header was set.
  */
 export function restoreOriginalReferer(request: CloudFrontRequest): boolean {
+    // Page loads only. A Referer check on a POST (a common CSRF defence) must never be satisfied by a cookie.
+    if (request.method !== "GET" && request.method !== "HEAD") return false;
     const carried = refererCookieOf(request);
     if (!carried) return false;
     const current = pathWithQuery(request);
@@ -250,8 +253,8 @@ function readAnswer(request: CloudFrontRequest): ChallengeAnswer {
         const form = new URLSearchParams(text);
         return { token: form.get(TOKEN_FIELD) ?? undefined, originalUrl: form.get(PARAM_ORIGINAL_URL) ?? query.get(PARAM_ORIGINAL_URL), viaPost: true, bodyMissing: false };
     }
-    if (!query.has(PARAM_ANSWER_MARKER)) {
-        // Not our form (a stale or crafted link): nothing to read, every cheq_ parameter is just stripped later.
+    if (request.method !== "GET" || !query.has(PARAM_ANSWER_MARKER)) {
+        // Not our form (a stale or crafted link, or a method the form never uses): nothing to read, every cheq_ parameter is just stripped later.
         return { token: undefined, originalUrl: null, viaPost: false, bodyMissing: false };
     }
     return { token: query.get(TOKEN_FIELD) || undefined, originalUrl: query.get(PARAM_ORIGINAL_URL), viaPost: false, bodyMissing: false };
@@ -555,7 +558,7 @@ const turnstileChallengeExample = async (settings: TurnstileSettings, request: C
     // even when the Lambda sees the origin's Host; otherwise the request Host.
     const redirectHost = allowedHostnames ? result.hostname : host;
     const headers: CloudFrontHeaders = {
-        location: [{ key: 'Location', value: redirectHost ? `https://${redirectHost}${returnPath}` : returnPath }],
+        location: [{ key: 'Location', value: redirectHost ? `https://${redirectHost}${asLocation(returnPath)}` : asLocation(returnPath) }],
         // SameSite=Lax, NOT Strict. A visitor who reaches the site from another site
         // (link click, ad, redirect) makes a cross-site top-level navigation. With Strict
         // the browser does not send _cq_se on that request, so the session is never seen

@@ -489,18 +489,24 @@ describe('request-helper handle', () => {
         expect(payload.endUserParams.requestUrl).toBe('https://example.com/my-page');
     });
 
-    it('fails open to cfRequest when host header is absent', async () => {
-        // Arrange
-        expectError = true;
-        const event = buildEvent('/my-page', 'example.com');
-        delete event.Records[0].cf.request.headers['host'];
+    it.each([
+        ['absent', undefined],
+        ['empty', ''],
+        ['not a valid host', 'exa mple.com:99999'],
+    ])('still asks RTI when the host header is %s (a bad Host must not skip the check)', async (_name, host) => {
+        const event = buildEvent('/my-page', 'example.com', '1.2.3.4', 'a=1');
+        if (host === undefined) {
+            delete event.Records[0].cf.request.headers['host'];
+        } else {
+            event.Records[0].cf.request.headers['host'] = [{ key: 'Host', value: host }];
+        }
 
-        // Act
-        const result = await handle(event, RequestType.ORIGIN_REQUEST);
+        await handle(event, RequestType.ORIGIN_REQUEST);
 
-        // Assert
-        expect(result).toBe(event.Records[0].cf.request);
-        expect(mocks.loggerError).toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledOnce();
+        expect(mocks.callRTI.mock.calls[0][0].endUserParams.requestUrl).toBe('https://invalid-host.invalid/my-page?a=1');
+        expect(mocks.shouldIgnore).toHaveBeenCalledWith('/my-page');
+        expect(mocks.loggerError).not.toHaveBeenCalled();
     });
 
     it('appends querystring to URL when present', async () => {
@@ -1470,6 +1476,54 @@ describe('request-helper handle', () => {
 
         // Assert
         expect(mocks.callRTI.mock.calls[0][0].endUserParams.headers['accept-language']).toBe('en, fr');
+    });
+
+    describe('ignorePaths cannot be used to skip the check with a crafted path', () => {
+        it.each([
+            '/account/login;x.css', '/account/login;jsessionid=1/x.css', '/static/..%2fcheckout', '/static/..%2Fcheckout',
+            '/assets/%2e%2e/checkout', '/static/../checkout.css', '/static\\..\\checkout', '/static/%5c..%5ccheckout',
+            '/a%3bx.css', '/static/%252e%252e/x.css', '/static//x.css', '/x%00.css', '/x\t.css',
+        ])('%j is checked by RTI although ignorePaths matches', async (uri) => {
+            mocks.shouldIgnore.mockReturnValue(true);
+
+            await handle(buildEvent(uri), RequestType.VIEWER_REQUEST);
+
+            expect(mocks.callRTI).toHaveBeenCalledOnce();
+        });
+
+        it.each(['/assets/app.min.css', '/static/img/logo%20dark.png', '/fonts/a-b_c.v2.woff2', '/health', '/'])('%j is still ignored', async (uri) => {
+            mocks.shouldIgnore.mockReturnValue(true);
+            const event = buildEvent(uri);
+
+            const result = await handle(event, RequestType.VIEWER_REQUEST);
+
+            expect(result).toBe(event.Records[0].cf.request);
+            expect(mocks.callRTI).not.toHaveBeenCalled();
+        });
+    });
+
+    it('debug logs never contain cookie values, credentials, the body, tokens or the API key', async () => {
+        (config as any).debug = true;
+        const lines: string[] = [];
+        const consoleSpy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { lines.push(String(line)); });
+        const event = buildEvent('/page', 'example.com', '1.2.3.4', 'cf-turnstile-response=TOKENVALUE&a=1', 'session=SECRETSESSION; _cq_se=SESSIONTOKEN|ray', {
+            method: 'POST', extraHeaders: { Authorization: 'Bearer BEARERVALUE' },
+        });
+        (event.Records[0].cf.request as any).body = { action: 'read-only', data: 'UEFTU1dPUkQ=', encoding: 'base64', inputTruncated: false };
+
+        await handle(event, RequestType.VIEWER_REQUEST);
+
+        const logged = lines.join('\n');
+        consoleSpy.mockRestore();
+        for (const secret of ['SECRETSESSION', 'SESSIONTOKEN', 'BEARERVALUE', 'UEFTU1dPUkQ=', 'TOKENVALUE', 'api-key']) {
+            expect(logged, secret).not.toContain(secret);
+        }
+        expect(logged).toContain('session=[REDACTED]; _cq_se=[REDACTED]');
+        expect(logged).toContain('RTI Request payload');
+        expect(logged).toContain('1.2.3.4');
+        // Only the log is redacted: RTI still receives the real values.
+        expect(mocks.callRTI.mock.calls[0][0].apiKey).toBe('api-key');
+        expect(mocks.callRTI.mock.calls[0][0].endUserParams.headers.cookie).toContain('SECRETSESSION');
     });
 
     it('checks ignorePaths against the pathname, without the query string', async () => {

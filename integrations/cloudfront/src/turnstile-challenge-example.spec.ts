@@ -984,3 +984,44 @@ describe('a page path that a browser would read as another host', () => {
         expect(solved.headers.location[0].value).toBe('/evil.com');
     });
 });
+
+describe('hardening (1.1.1)', () => {
+    const refCookie = '_cq_ref=%2Fpage|https%3A%2F%2Fwww.google.com%2F';
+
+    it.each(['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])('the carried Referer is never put on a %s', (method) => {
+        const request = { ...buildTurnstileRequest('', 'example.com', refCookie), method } as CloudFrontRequest;
+        expect(restoreOriginalReferer(request)).toBe(false);
+        expect(request.headers['referer']).toBeUndefined();
+    });
+
+    it.each(['GET', 'HEAD'])('the carried Referer is restored on a %s', (method) => {
+        const request = { ...buildTurnstileRequest('', 'example.com', refCookie), method } as CloudFrontRequest;
+        expect(restoreOriginalReferer(request)).toBe(true);
+        expect(request.headers['referer'][0].value).toBe('https://www.google.com/');
+    });
+
+    it('a HEAD that carries a token is not verified: it gets the challenge page', async () => {
+        const post = stubSiteverify(true);
+        const result = await challenge({ ...buildTurnstileRequest(solvedQuery, 'example.com'), method: 'HEAD' } as CloudFrontRequest, buildRTIResponse()) as any;
+        expect(result.status).toBe('403');
+        expect(post).not.toHaveBeenCalled();
+    });
+
+    it('writes a return URL with a space, a non-ASCII letter or a line separator percent-encoded into Location', async () => {
+        stubSiteverify(true, { hostname: 'example.com' });
+        const query = new URLSearchParams({ cheq_challenge: '1', 'cf-turnstile-response': 'valid-token', cheq_original_url: '/caf\u00e9 \u2028x?q=1#f' }).toString();
+        const result = await challenge(buildTurnstileRequest(query, 'example.com'), buildRTIResponse()) as any;
+        expect(result.status).toBe('302');
+        expect(result.headers.location[0].value).toBe('https://example.com/caf%C3%A9%20%E2%80%A8x?q=1#f');
+        expect(result.headers.location[0].value).toMatch(/^[\x21-\x7e]+$/);
+    });
+
+    it('a lone surrogate in the path or the Referer does not make the challenge throw', async () => {
+        const request = { ...buildTurnstileRequest('a=1', 'example.com'), uri: '/p\ud800' } as CloudFrontRequest;
+        request.headers['referer'] = [{ key: 'Referer', value: 'https://a.example/\udc00' }];
+        const result = await challenge(request, buildRTIResponse()) as any;
+        expect(result.status).toBe('403');
+        expect(result.headers['set-cookie']).toBeUndefined();
+        expect(result.body).toContain('cheq_original_url=%2Fp%EF%BF%BD%3Fa%3D1');
+    });
+});

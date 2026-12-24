@@ -3,10 +3,30 @@
 All notable changes to the CloudFront integration. Versions are git tags (`v1.0.0`); the version in `package.json`
 is the version you run. Upgrade instructions are in [UPGRADE.md](UPGRADE.md).
 
+## 1.1.1 — 2026-12-23
+
+Hardening after a security review of 1.1.0. No configuration change. Steps:
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-110-to-111).
+
+### Security
+
+- **`ignorePaths` can no longer be reached with a crafted path.** A path with `;`, a backslash, `..`, `//`, a control
+  character or an encoded slash, backslash, semicolon, dot, NUL or percent sign is always checked by RTI, so
+  `/account/login;x.css` or `/static/..%2fcheckout` no longer skip the check. See *Ignored paths are unchecked paths*
+  in the README for what the list still means for origins with catch-all routes.
+- **Debug logs are redacted.** With `debug: true` the logged event and RTI payload contained cookie values,
+  `Authorization` headers, the request body, Turnstile tokens and the API key. They are now `[REDACTED]`; cookie names
+  are kept. The README described these logs as "headers and IP addresses"; it now lists what is logged.
+- **The carried Referer (`_cq_ref`) is restored on `GET` and `HEAD` only,** never on a form post.
+- A missing or malformed `Host` header no longer makes a request skip RTI.
+- The redirect after a challenge percent-encodes a space or non-ASCII character in the return URL instead of writing
+  it raw into `Location`. A lone UTF-16 surrogate in a path or Referer no longer makes the challenge fail open.
+- A `HEAD` request that carries a token is not sent to verification.
+
 ## 1.1.0 — 2026-12-23
 
 Contains a **security fix**; upgrading from 1.0.0 is recommended. No configuration change is required. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-100-to-110).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-110-to-111).
 
 ### Security
 

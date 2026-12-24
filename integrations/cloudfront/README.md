@@ -135,6 +135,7 @@ integrations/cloudfront/
 │   ├── request-helper.ts              # Shared RTI processing logic (both lambdas call this)
 │   ├── return-path.ts                 # Same-site check for every redirect after a challenge
 │   ├── circuit-breaker.ts             # Optional: skip RTI for a while after repeated failures
+│   ├── log-redaction.ts               # Removes secrets from debug log lines
 │   ├── turnstile-challenge-example.ts # Reference CAPTCHA challenge implementation (Cloudflare Turnstile)
 │   ├── request-helper.spec.ts         # Unit tests for the handler (+ the shared behavioral suite)
 │   ├── request-helper.integration.spec.ts # Shared integration suite with the real decision logic
@@ -355,7 +356,7 @@ These control *how* a BLOCK or CHALLENGE is executed.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `ignorePaths` | `string[]` | `undefined` | Array of regex pattern strings. Paths matching any pattern are passed through without RTI evaluation. Example: `['example1', '\\.css$', '\\.js$', '\\.png$', '^/health']`. Note: patterns are strings, not regex literals — do not wrap in `/` delimiters. |
+| `ignorePaths` | `string[]` | `undefined` | Array of regex pattern strings. Paths matching any pattern are passed through without RTI evaluation. Example: `['example1', '\\.css$', '\\.js$', '\\.png$', '^/health']`. Note: patterns are strings, not regex literals — do not wrap in `/` delimiters. **Ignored paths are not checked at all**, see [Ignored paths are unchecked paths](#ignored-paths-are-unchecked-paths). |
 | `routeToEventType` | `RouteToEventType[]` | `undefined` | Maps URL path + HTTP method patterns to CHEQ event types (e.g. PAGE_LOAD, PURCHASE, SEARCH). Used for analytics segmentation in the RTI payload. |
 
 **`RouteToEventType` structure:**
@@ -388,11 +389,27 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | `rtiServiceURI` | `string` | `'https://rti-global.cheqzone.com/defend/4.1/traffic'` | Override the RTI service endpoint. Leave `undefined` for production. Set to a dev/staging URL for testing. |
 | `rtiLoggerURI` | `string` | `'https://rtilogger.production.cheq-platform.com'` | Override the RTI logger endpoint. Leave `undefined` for production. |
 
+### Ignored paths are unchecked paths
+
+A request whose path matches `ignorePaths` goes to the origin without an RTI call and without `x-cheq-rti-result`,
+whatever its method. The shipped list covers static file extensions, health checks and asset folders. Keep in mind:
+
+- **Only the path decides.** If your origin answers `/account/login/x.css` or `/index.php/x.js` with the page itself
+  (catch-all routes, PHP path info, single-page application fallbacks), an extension pattern lets a client skip the
+  check for that page by adding the suffix. In that case remove the extension patterns and ignore only folders that
+  contain nothing but files, for example `^/static/`, or better, serve static files from their own CloudFront
+  behaviour without the Lambda.
+- **Paths that a server may read differently are never ignored.** A path with `;`, a backslash, `..`, `//`, a control
+  character or an encoded slash, backslash, semicolon, dot, NUL or percent sign (`%2f`, `%5c`, `%3b`, `%2e`, `%00`,
+  `%25`) is always checked, so `/account/login;x.css` and `/static/..%2fcheckout` do not match the list. A URL with
+  `;jsessionid=` is therefore checked even when it is a static file.
+- **Anchor your own patterns** (`^/health$`, not `health`): an unanchored pattern matches anywhere in the path.
+
 ### Debug & Observability
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `debug` | `boolean` | `false` | Enables verbose `console.log` output: full CloudFront event, RTI request payload, RTI response, determined action, and action strategy. These appear in CloudWatch Logs. **Disable in production** — logs contain full request data. |
+| `debug` | `boolean` | `false` | Enables verbose `console.log` output: full CloudFront event, RTI request payload, RTI response, determined action, and action strategy. These appear in CloudWatch Logs. Cookie values, `Authorization` headers, the request body, Turnstile tokens and the API key are replaced by `[REDACTED]`; URLs, IP addresses, cookie names and all other headers are logged. **Disable in production.** |
 | `telemetry` | `boolean` | — | Required. When `true`, sends RTI request duration (`rti_duration: {ms}`) to the logger endpoint after each RTI call. The handler waits for it (up to 1,000ms), so keep it `false` unless you are measuring. See [Telemetry](#telemetry). |
 | `logErrors` | `boolean` | `true` | When `true`, errors caught while handling a request (including challenge errors) are sent to the logger endpoint. Set to `false` to stop sending them; they are still written to `console.error` (CloudWatch Logs). The handler waits at most 250ms for this call, so during an outage some of these copies can be lost; CloudWatch has all of them. |
 
@@ -528,7 +545,7 @@ CloudFront Event
        ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ 1. DEBUG LOGGING                                                 │
-│    If config.debug: log full event + request type label          │
+│    If config.debug: log event (secrets redacted) + type label    │
 └─────────────────────────────────────────────────────────────────┘
        │
        ▼
@@ -906,7 +923,8 @@ itself. The example therefore carries it:
    2048 characters), the response sets `_cq_ref={return URL}|{Referer}` (both percent-encoded; `Path=/; Secure;
    SameSite=Lax; Max-Age=1800`). Nothing is set for a direct visit, and an answer or retry never overwrites it.
 2. **302 after a solved challenge:** the cookie is set again with `Max-Age=120`; it only has to survive the redirect.
-3. **Every request, before RTI** (`config.restoreReferer`, wired by `createTurnstileChallenge`): when the request is
+3. **Every `GET` and `HEAD`, before RTI** (`config.restoreReferer`, wired by `createTurnstileChallenge`; never on a
+   `POST` or another method, so a Referer check on a form post cannot be satisfied by a cookie): when the request is
    for the URL stored in `_cq_ref` and has **no Referer or names that page itself** (what a browser sends after the
    challenge, or on a reload), the `Referer` header is set to the stored value. RTI and the origin then see the real
    source. A Referer from any other page is left alone, so normal navigation is never rewritten.
@@ -1106,7 +1124,11 @@ RTI Response: {"metadata":{"version":"..."},"decision":{"verdict":"benign"},...}
 action upon response: ALLOW (0)
 ```
 
-> Never leave `debug: true` in production — logs contain full request data including headers and IP addresses.
+> Never leave `debug: true` in production. The debug lines contain the full request URL with its query string, the
+> client IP, cookie **names** and every other request header. Cookie values, `Authorization` and `Proxy-Authorization`
+> headers, the request body, Turnstile tokens and the CHEQ API key are replaced by `[REDACTED]` in the log
+> (`src/log-redaction.ts`). Only the log is changed: RTI and the origin receive the real values. A secret that your site
+> puts in a URL or in a custom header is logged as is.
 
 ### Telemetry
 
