@@ -331,13 +331,51 @@ values with every RTI request. **They change nothing by themselves:** a policy i
 
 What is compared: a `Referer` on a request that says it has no source page (`sec-fetch-site: none`), and Chromium-only
 `Accept` types, client hints or TLS fingerprint under a Firefox or Safari user agent, an `Accept` header that the claimed
-Chrome version no longer sends, and a browser without Brotli support. Crawlers that identify themselves in the user agent,
+Chrome version no longer sends, a browser without Brotli support, a data saver header (`save-data`) from a desktop
+browser, and a page opened from the same site without any cookie. Crawlers that identify themselves in the user agent,
 such as Googlebot, are never marked. A missing header never counts, so on origin-request only the headers in the origin
-request policy are used; the shipped policies do not include `sec-fetch-site` or `sec-ch-ua`, and Brotli is checked on
-viewer-request only.
+request policy are used; the shipped policies do not include `sec-fetch-site` or `sec-ch-ua`, and Brotli and
+cookies are checked on viewer-request only.
 
 To use it, add a policy *Custom Param 4 equals `edge_suspicious`* with the result **Suspicious** (a CAPTCHA by default). Do
 not block on it: a few real visitors also match. Set `edgeSignals: false` to stop sending both values.
+
+### Challenge for new visitors
+
+Scraping services repeat a request from many IP addresses until one is allowed. `challengeNewVisitorPaths` makes that much
+less useful: on the pages you list, every new visitor gets the challenge once, also when RTI allows the request.
+
+```typescript
+challengeNewVisitorPaths: ['/products/'],   // regex strings, not case-sensitive
+```
+
+- Off by default. It needs `Mode.BLOCKING` and a configured `challenge`. RTI still checks every request, and blocked traffic
+  stays blocked.
+- **Real visitors see it too,** for a moment or with a click, depending on the Turnstile widget mode. A solved challenge is
+  remembered for `sessionTtlSeconds` (300 by default); raise it, for example to `3600`, when you use this option. Visitors
+  without cookies or JavaScript cannot pass.
+- **SEO:** crawlers that RTI confirms by their IP address and your policies allow are not challenged and get the normal page:
+  Google (Search, Ads, Shopping, Search Console tests), Bing and Meta (Facebook, Instagram and WhatsApp previews). A client
+  that only uses such a name is challenged, and so is a request that comes through one of Google's user-triggered tools
+  (page translation, PageSpeed Insights). Other crawlers and link previews, for example Pinterest and X, get the challenge
+  page (HTTP 403), and a search engine removes a page that answers 403. After you turn it on, test a listed page with
+  *URL inspection* in Search Console.
+- **Every method is checked on these pages,** because an origin that answers a POST with the page would otherwise give it to
+  anyone who asks that way. A POST from a visitor without a solved challenge gets the challenge page and its data is lost,
+  so never list a payment return or a form target. Everywhere else a POST is still forwarded with `x-cheq-rti-result`.
+- **The same data on another URL is not covered.** If a JSON or API route returns what the page shows (with Next.js,
+  `/_next/data/…/products/x.json`), it must not be in `ignorePaths`; the shipped list ignores all of `/_next/`. Narrow it to
+  `'^/_next/static/'`, and add the route to this list if your site loads the page again when the route answers 403
+  (Next.js does).
+- Monitoring tools and other clients that you allow by IP **are** challenged: leave their pages out of the list.
+- List only pages that visitors open. A path that your scripts load with `fetch()` would get the challenge page instead of
+  data.
+- On origin-request, pages that CloudFront answers from its cache never reach the Lambda. Use viewer-request.
+- **Use it with `bindSessionToIp: true`** (in `turnstileConfig`). Otherwise one solved challenge, copied with its
+  User-Agent, opens the listed pages from any number of IP addresses until it expires.
+- A service that runs a real browser and solves challenges can still get through, one address at a time.
+
+Try it on staging first, then on a few pages in production, and compare conversion before you extend it.
 
 ### Action Routing
 
@@ -407,6 +445,7 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | `maxDurationMs` | `number` | `4000` viewer-request, `10000` origin-request | One time limit shared by everything the Lambda waits for in a request (RTI, challenge verification, logger). Each call also keeps its own timeout. Keep it below 5000 on viewer-request, where CloudFront stops the Lambda. |
 | `circuitBreaker` | `{ failureThreshold: number, openMs: number }` | `undefined` (off) | Skips RTI for `openMs` after `failureThreshold` failed calls in a row, so an RTI outage does not slow down every request. **Requests pass without a check while it is open**, without `x-cheq-rti-result`. Each Lambda container counts on its own. Example: `{ failureThreshold: 5, openMs: 30000 }`. |
 | `edgeSignals` | `boolean` | `true` | Sends the visitor's JA4 as Custom Param 3 and `edge_suspicious` as Custom Param 4 when the request headers contradict each other. See [Edge signals](#edge-signals-custom-param-3-and-4). |
+| `challengeNewVisitorPaths` | `string[]` | `undefined` | Page paths (regex strings) where every new visitor gets the challenge once. See [Challenge for new visitors](#challenge-for-new-visitors). |
 | `rtiServiceURI` | `string` | `'https://rti-global.cheqzone.com/defend/4.1/traffic'` | Override the RTI service endpoint. Leave `undefined` for production. Set to a dev/staging URL for testing. |
 | `rtiLoggerURI` | `string` | `'https://rtilogger.production.cheq-platform.com'` | Override the RTI logger endpoint. Leave `undefined` for production. |
 
@@ -868,6 +907,8 @@ The settings live in the `turnstile` block at the top of [`src/config.ts`](src/c
 | `siteKey` | Turnstile dashboard → site key (rendered in the challenge page) |
 | `secretKey` | Turnstile dashboard → secret key (sent to Cloudflare's `siteverify`) |
 | `sessionSigningSecret` | A random string of at least 32 bytes: run `openssl rand -hex 32`, which prints 64 hex characters such as `4f8c2a9e61d07b35c9e2f4a18d6b03e7a5c1f9d2e8b47a06c3d5e1f9b2a84c7d` (generate your own; never reuse an example). Shorter or guessable values work but can be brute-forced, which lets anyone forge sessions. It signs the `_cq_se` session cookie. **Not the Turnstile secret.** Changing it ends every open session (visitors are challenged again). |
+
+`bindSessionToIp` (optional, default `false`) also binds the session to the visitor's IP address (an IPv6 address counts by its /64 network), so one solved challenge cannot be reused from other addresses. A visitor whose address changes, for example from Wi-Fi to mobile data, is challenged again. Turning it on or off invalidates the open sessions once.
 
 `sessionTtlSeconds` (default 300) sets how long a solved challenge is remembered. It must be a positive whole number of seconds; any other value (0, negative, fractional, a string) logs a warning and 300 is used.
 

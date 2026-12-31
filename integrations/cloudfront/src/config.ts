@@ -76,6 +76,15 @@ export interface CloudfrontConfig extends Config {
     edgeSignals?: boolean;
 
     /**
+     * Off by default. Regex strings (not case-sensitive) of page paths where every new visitor gets the challenge once,
+     * even when RTI allows the request, for example `['/products/']`. A solved challenge is remembered for
+     * `sessionTtlSeconds`. Crawlers that RTI confirms by IP address are not challenged. Needs `Mode.BLOCKING` and a configured
+     * `challenge`. Applies to every method: a POST without a solved challenge gets the challenge page and its data is lost.
+     * List only pages that visitors open: never a payment return, a form target or a path that scripts load with fetch().
+     */
+    challengeNewVisitorPaths?: string[];
+
+    /**
      * The list of headers to keep in the request that will be sent to RTI. 
      * This is optional and can be used to reduce the size of the request if there are many headers that are not needed. 
      * If not provided (meaning empty array, null or undefined are not allowed), all headers will be kept.

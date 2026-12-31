@@ -7,6 +7,9 @@ export const EDGE_SUSPICIOUS = "edge_suspicious";
 
 const DECLARED_CRAWLER = /bot|crawl|spider|\+https?:/i;
 
+// Phones and tablets, the only devices where a browser has a data saver setting.
+const MOBILE = /Android|Mobile|iPhone|iPad/;
+
 // Second part of the JA4: the hash of the TLS cipher list that Chromium browsers offer.
 const CHROMIUM_CIPHERS = "8daaf6152771";
 
@@ -16,8 +19,9 @@ const CHROMIUM_CIPHERS = "8daaf6152771";
  * the headers in the origin request policy.
  * @param isViewerRequest true on viewer-request, where Accept-Encoding is still the browser's own. Before
  *   origin-request CloudFront rewrites it to what the cache policy allows.
+ * @param method the request method. The cookie check is for page views only (GET, HEAD), not for a submitted form.
  */
-export function findEdgeSignals(headers: CloudFrontHeaders, isViewerRequest: boolean): string[] {
+export function findEdgeSignals(headers: CloudFrontHeaders, isViewerRequest: boolean, method = "GET"): string[] {
     const userAgent = headerValue(headers, "user-agent");
     // Crawlers that say so (Googlebot sends a Chrome user agent with its own Accept) do not pretend to be a visitor.
     // RTI verifies them; a policy on this signal must not turn an allowed crawler into a CAPTCHA.
@@ -51,6 +55,18 @@ export function findEdgeSignals(headers: CloudFrontHeaders, isViewerRequest: boo
     if (isViewerRequest && (isChromium || isOtherBrowser) && accept.startsWith("text/html")
         && headerValue(headers, "sec-fetch-site") !== "" && acceptEncoding !== "" && !/\bbr\b/.test(acceptEncoding)) {
         signals.push("no_brotli");
+    }
+    // Desktop browsers have no data saver setting, so they never send Save-Data.
+    if ((isChromium || isOtherBrowser) && !MOBILE.test(userAgent) && headerValue(headers, "save-data").toLowerCase() === "on") {
+        signals.push("desktop_save_data");
+    }
+    // A visitor who opens this page from another page of the same site already has cookies (at least CHEQ's own).
+    // Only on viewer-request: before origin-request CloudFront removes the cookies the policies do not name.
+    // Not a form post: the challenge page itself is answered with one, by a visitor who may have no cookie yet.
+    if (isViewerRequest && (method === "GET" || method === "HEAD") && (isChromium || isOtherBrowser) && accept.startsWith("text/html")
+        && headerValue(headers, "sec-fetch-site") === "same-origin" && headerValue(headers, "sec-fetch-mode") === "navigate"
+        && headerValue(headers, "cookie") === "") {
+        signals.push("same_site_without_cookies");
     }
     // Not checked the other way round: antivirus and company proxies replace the TLS fingerprint of a real Chrome.
     if (isOtherBrowser && getJa4(headers).split("_")[1] === CHROMIUM_CIPHERS) {

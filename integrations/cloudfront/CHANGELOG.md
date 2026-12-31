@@ -3,10 +3,28 @@
 All notable changes to the CloudFront integration. Versions are git tags (`v1.0.0`); the version in `package.json`
 is the version you run. Upgrade instructions are in [UPGRADE.md](UPGRADE.md).
 
+## 1.3.0 — 2026-12-31
+
+No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
+
+### Detection
+
+- **Two more edge signals** behind Custom Param 4 (`edge_suspicious`): a data saver header from a desktop browser, and a
+  page opened from the same site without any cookie (viewer-request only). An existing policy on Custom Param 4 uses
+  them without a change.
+- **Optional check for new visitors.** `challengeNewVisitorPaths` (off by default) shows the challenge once to every new
+  visitor on the pages you list, also when RTI allows the request, for every request method. Crawlers that RTI confirms
+  by IP address (Google, Bing, Meta) are not challenged. See *Challenge for new visitors* in the README.
+
+### Challenge
+
+- **Optional `bindSessionToIp`** (Turnstile settings, off by default): a solved challenge is valid from the visitor's IP
+  address only, so it cannot be shared between many addresses. Sessions and cookies are unchanged while it is off.
+
 ## 1.2.0 — 2026-12-24
 
 No configuration change is required, and no visitor is treated differently until you add a policy. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
 
 ### Detection
 
@@ -18,7 +36,7 @@ No configuration change is required, and no visitor is treated differently until
 ## 1.1.1 — 2026-12-23
 
 Hardening after a security review of 1.1.0. No configuration change. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
 
 ### Security
 
@@ -38,7 +56,7 @@ Hardening after a security review of 1.1.0. No configuration change. Steps:
 ## 1.1.0 — 2026-12-23
 
 Contains a **security fix**; upgrading from 1.0.0 is recommended. No configuration change is required. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-10x-or-11x-to-120).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
 
 ### Security
 

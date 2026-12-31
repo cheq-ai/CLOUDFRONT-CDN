@@ -34,6 +34,12 @@ export interface TurnstileSettings {
      * off) is answered with a GET form, so visitors still get through while the misconfiguration is logged.
      */
     submitMethod?: "POST" | "GET";
+    /**
+     * Off by default. Also binds the `_cq_se` session to the visitor's IP address (IPv4: the address, IPv6: its /64
+     * network), so a solved challenge cannot be reused from other addresses. A visitor whose address changes, for
+     * example from Wi-Fi to mobile data, is challenged again. Turning it on or off invalidates the open sessions once.
+     */
+    bindSessionToIp?: boolean;
 }
 
 const isPlaceholder = (value: string | undefined): boolean => !value || value.trim() === "" || value.trim() === "REPLACE_ME";
@@ -65,13 +71,32 @@ const cookieValue = (cookies: string[], name: string): string | undefined =>
  * Deliberately NOT bound to the visitor's `_cq_duid`: on a first visit the challenge is solved before the CHEQ tag
  * has set that cookie, so a bound session broke as soon as it appeared and the visitor had to solve the CAPTCHA twice.
  */
-function signSession(secret: string, expiresAt: number, rayId: string, userAgent: string): string {
-    return createHmac("sha256", secret).update(JSON.stringify(["se", expiresAt, rayId, userAgent])).digest("hex").slice(0, 32);
+function signSession(secret: string, expiresAt: number, rayId: string, userAgent: string, network?: string): string {
+    // Without a network the signed value is the one of earlier versions, so open sessions stay valid after an upgrade.
+    const signed = network === undefined ? ["se", expiresAt, rayId, userAgent] : ["se", expiresAt, rayId, userAgent, network];
+    return createHmac("sha256", secret).update(JSON.stringify(signed)).digest("hex").slice(0, 32);
+}
+
+/**
+ * What a session is bound to with `bindSessionToIp`: an IPv4 address, or the /64 network of an IPv6 address (a device
+ * changes the other half of its IPv6 address on its own, often daily). Undefined when the option is off.
+ */
+function sessionNetwork(settings: TurnstileSettings, request: CloudFrontRequest): string | undefined {
+    if (!settings.bindSessionToIp) return undefined;
+    const ip = (request.clientIp ?? "").toLowerCase();
+    if (!ip.includes(":")) return ip;
+    const [head, tail] = ip.split("::");
+    const groups = head === "" ? [] : head.split(":");
+    if (tail !== undefined) {
+        const end = tail === "" ? [] : tail.split(":");
+        groups.push(...Array(Math.max(0, 8 - groups.length - end.length)).fill("0"), ...end);
+    }
+    return groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, "")).join(":");
 }
 
 /** Checks a session signature in constant time. The secret is never a placeholder: createTurnstileChallenge refuses one. */
-function isValidSessionSignature(secret: string, expiresAt: number, rayId: string, userAgent: string, signature: string): boolean {
-    const expected = Buffer.from(signSession(secret, expiresAt, rayId, userAgent));
+function isValidSessionSignature(secret: string, expiresAt: number, rayId: string, userAgent: string, signature: string, network?: string): boolean {
+    const expected = Buffer.from(signSession(secret, expiresAt, rayId, userAgent, network));
     const actual = Buffer.from(signature);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
@@ -551,7 +576,7 @@ const turnstileChallengeExample = async (settings: TurnstileSettings, request: C
     }
 
     const expiresAt = Date.now() + (ttl * 1000);
-    const signature = signSession(settings.sessionSigningSecret, expiresAt, response.ids.rayId, userAgentOf(request));
+    const signature = signSession(settings.sessionSigningSecret, expiresAt, response.ids.rayId, userAgentOf(request), sessionNetwork(settings, request));
     const sessionToken = `${expiresAt}.${signature}`;
 
     // Redirect host: the hostname Cloudflare verified (and we allow-listed) when a list is configured, which is right
@@ -630,7 +655,7 @@ const turnstileValidateChallengeExample = async (settings: TurnstileSettings, re
             }
             
             // Verify signature (keyed HMAC, constant-time compare)
-            const match = isValidSessionSignature(settings.sessionSigningSecret, expiresAt, rayId, userAgentOf(request), signature);
+            const match = isValidSessionSignature(settings.sessionSigningSecret, expiresAt, rayId, userAgentOf(request), signature, sessionNetwork(settings, request));
 
             if (isDebug) {
                 console.log(`[validateChallenge] signature match: ${match}`);

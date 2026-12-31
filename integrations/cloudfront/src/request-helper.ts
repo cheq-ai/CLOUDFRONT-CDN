@@ -70,7 +70,7 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         }
 
         // Before restoreReferer: the checks need the headers exactly as the browser sent them.
-        const edgeSignals = config.edgeSignals === false ? undefined : findEdgeSignals(cfRequest.headers, requestType === RequestType.VIEWER_REQUEST);
+        const edgeSignals = config.edgeSignals === false ? undefined : findEdgeSignals(cfRequest.headers, requestType === RequestType.VIEWER_REQUEST, cfRequest.method);
 
         // A visitor coming back from a solved challenge: put the Referer of the request that was challenged back
         // in place (the browser can only send the challenge page, or nothing) before RTI and the origin see it.
@@ -240,6 +240,23 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             }
         }
 
+        // config.challengeNewVisitorPaths: the request would now go to the origin (allowed, or a POST that the CAPTCHA
+        // strategy never challenges), but these pages are shown only after one solved challenge. Every method counts:
+        // an origin that answers a POST with the page would otherwise hand it to anyone who asks that way.
+        if (needsNewVisitorChallenge(cfRequest, rtiResponse) && config.challenge) {
+            try {
+                if (!await isValidChallenge(cfRequest, isDebugEnabled)) {
+                    if (isDebugEnabled) {
+                        console.log("new visitor on a protected path, sending the challenge");
+                    }
+                    return await config.challenge(cfRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse), deadline);
+                }
+            } catch (e) {
+                await reportChallengeError(getCfRequestId(event), e, deadline);
+                return cfRequest;
+            }
+        }
+
         // action is Action.ALLOW, pass headers
         setHeaders(cfRequest.headers, rtiResponse);
 
@@ -322,6 +339,50 @@ if (config.challenge !== undefined && config.isChallengeAnswer === undefined) {
 
 // Only these methods can be challenged without losing the request: see the CAPTCHA case in handle().
 const CHALLENGEABLE_METHODS = ['GET', 'HEAD'];
+
+if (config.challengeNewVisitorPaths?.length && config.challenge === undefined) {
+    console.warn("config.challengeNewVisitorPaths is set but config.challenge is not: new visitors are not challenged");
+}
+
+// A crawler that RTI confirms by its IP address: reason 20 is an address of Google's or Bing's crawlers, 117 one of Meta's.
+// Not with -24: those are Google's user-triggered fetchers (page translation and similar tools), which fetch any page for
+// anyone. A crawler's name in the User-Agent (reason 116) proves nothing, anyone can send it.
+const isConfirmedCrawler = (reasons: number[]): boolean =>
+    (reasons.includes(20) && !reasons.includes(-24)) || reasons.includes(117);
+
+// The path as written, and as a lenient origin may read it: decoded (up to three times), "\" as "/", ";parameters"
+// dropped, repeated slashes merged, "." and ".." resolved. A listed page stays listed however its URL is spelled.
+function pathReadings(uri: string): string[] {
+    const readings = new Set([uri]);
+    let path = uri;
+    for (let i = 0; i < 3; i++) {
+        try {
+            const decoded = decodeURIComponent(path);
+            if (decoded === path) break;
+            readings.add(path = decoded);
+        } catch {
+            break; // malformed encoding: keep what we have
+        }
+    }
+    const lenient = path.replace(/\\/g, "/").replace(/;[^/]*/g, "").replace(/\/{2,}/g, "/");
+    readings.add(lenient);
+    try {
+        readings.add(decodeURIComponent(new URL(lenient, "https://host.invalid").pathname));
+    } catch { /* keep what we have */ }
+    return [...readings];
+}
+
+function needsNewVisitorChallenge(cfRequest: CloudFrontRequest, rtiResponse: RTIResponse): boolean {
+    // OPTIONS is a browser's CORS preflight: it never carries cookies and returns no page.
+    if (!config.challengeNewVisitorPaths?.length || config.mode !== Mode.BLOCKING || cfRequest.method === "OPTIONS") {
+        return false;
+    }
+    if (isConfirmedCrawler(rtiResponse.cheqDetection?.reasons ?? [])) {
+        return false;
+    }
+    const readings = pathReadings(cfRequest.uri);
+    return config.challengeNewVisitorPaths.map((pattern) => new RegExp(pattern, "i")).some((pattern) => readings.some((path) => pattern.test(path)));
+}
 
 // Block and redirect answers must never be cached: on the origin-request trigger CloudFront caches what the Lambda
 // returns (403/404 for 10 s by default), so one bot's block page would be served to every visitor of that URL.

@@ -56,6 +56,41 @@ describe('findEdgeSignals', () => {
         });
     });
 
+    describe('Save-Data', () => {
+        const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Mobile Safari/537.36';
+        it.each([
+            ['desktop Chrome', CHROME, 'on', ['desktop_save_data']],
+            ['a made-up desktop platform', CHROME.replace('Windows NT 10.0; Win64; x64', 'SS; Linux x86_64'), 'on', ['desktop_save_data']],
+            ['desktop Chrome with another value', CHROME, 'off', []],
+            ['Android, which has a data saver', ANDROID, 'on', []],
+            ['an app', 'ShopApp/3.1', 'on', []],
+        ])('%s', (_name, ua, value, expected) => {
+            expect(find(h({ 'user-agent': ua, 'save-data': value }))).toEqual(expected);
+        });
+    });
+
+    describe('same-site page view without cookies', () => {
+        const page = { 'user-agent': CHROME, accept: CHROME_ACCEPT, 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'navigate', referer: 'https://shop.example.com/' };
+        it('is marked', () => {
+            expect(find(h(page))).toEqual(['same_site_without_cookies']);
+        });
+        it.each([
+            ['with a cookie', { ...page, cookie: '_cq_duid=1' }],
+            ['coming from another site', { ...page, 'sec-fetch-site': 'cross-site' }],
+            ['a typed address', { ...page, 'sec-fetch-site': 'none', referer: '' }],
+            ['a script request', { ...page, 'sec-fetch-mode': 'cors', accept: '*/*' }],
+        ])('is not marked %s', (_name, headers) => {
+            expect(find(h(headers))).toEqual([]);
+        });
+        it('is not marked on a form post, such as the answer to the challenge', () => {
+            expect(findEdgeSignals(h(page), true, 'POST')).toEqual([]);
+            expect(findEdgeSignals(h(page), true, 'HEAD')).toEqual(['same_site_without_cookies']);
+        });
+        it('is not checked on origin-request, where cookies may have been removed', () => {
+            expect(findEdgeSignals(h(page), false)).toEqual([]);
+        });
+    });
+
     describe('browser without Brotli', () => {
         const page = { accept: PLAIN_ACCEPT, 'sec-fetch-site': 'none' };
         it.each([['gzip'], ['gzip, deflate']])('finds "%s"', (encoding) => {

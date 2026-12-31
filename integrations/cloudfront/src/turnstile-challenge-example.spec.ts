@@ -1025,3 +1025,46 @@ describe('hardening (1.1.1)', () => {
         expect(result.body).toContain('cheq_original_url=%2Fp%EF%BF%BD%3Fa%3D1');
     });
 });
+
+describe('bindSessionToIp', () => {
+    const bound: TurnstileSettings = { ...testSettings, bindSessionToIp: true };
+    const from = (ip: string, cookie?: string) => ({ ...buildRequest(cookie), clientIp: ip }) as CloudFrontRequest;
+    async function solveFrom(ip: string, settings = bound): Promise<string> {
+        stubSiteverify(true);
+        const result = await build(settings).challenge({ ...buildTurnstileRequest(solvedQuery), clientIp: ip } as CloudFrontRequest, buildRTIResponse('ray-ip')) as any;
+        return result.headers['set-cookie'][0].value.split(';')[0];
+    }
+
+    it('accepts the session from the address that solved the challenge, and from no other', async () => {
+        const cookie = await solveFrom('203.0.113.7');
+        expect(await build(bound).validateChallenge(from('203.0.113.7', cookie), false)).toBe(true);
+        expect(await build(bound).validateChallenge(from('203.0.113.8', cookie), false)).toBe(false);
+        expect(await build(bound).validateChallenge(from('2001:db8::1', cookie), false)).toBe(false);
+    });
+
+    it.each([
+        ['the same address', '2001:db8:12:9900:f8:d2d3:1e14:dbaf', true],
+        ['another address in the same /64 network', '2001:db8:12:9900::1', true],
+        ['the same network written with leading zeros', '2001:0db8:0012:9900:0:0:0:2', true],
+        ['another network', '2001:db8:12:9901:f8:d2d3:1e14:dbaf', false],
+        ['a shorter prefix of the same network', '2001:db8:12::9900', false],
+    ])('IPv6: %s', async (_name, ip, expected) => {
+        const cookie = await solveFrom('2001:db8:12:9900:f8:d2d3:1e14:dbaf');
+        expect(await build(bound).validateChallenge(from(ip, cookie), false)).toBe(expected);
+    });
+
+    it('treats "::1" and a compressed network alike on both sides', async () => {
+        expect(await build(bound).validateChallenge(from('0:0:0:0:0:0:0:1', await solveFrom('::1')), false)).toBe(true);
+        expect(await build(bound).validateChallenge(from('2001:db8:0:0:1::5', await solveFrom('2001:db8::9')), false)).toBe(true);
+    });
+
+    it('is off by default: the session then follows the visitor to another address', async () => {
+        const cookie = await solveFrom('203.0.113.7', testSettings);
+        expect(await validateChallenge(from('198.51.100.9', cookie), false)).toBe(true);
+    });
+
+    it('does not accept a session from before the option was turned on, or after it was turned off', async () => {
+        expect(await build(bound).validateChallenge(from('203.0.113.7', await solveFrom('203.0.113.7', testSettings)), false)).toBe(false);
+        expect(await validateChallenge(from('203.0.113.7', await solveFrom('203.0.113.7')), false)).toBe(false);
+    });
+});

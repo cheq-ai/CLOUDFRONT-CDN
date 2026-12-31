@@ -1,5 +1,5 @@
 // cspell:ignore duid pvid
-import { vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { Mode } from '../../core/models/mode.model';
 import type { CloudFrontRequestEvent } from 'aws-lambda';
 
@@ -164,6 +164,7 @@ function setConfig(overrides: any) {
         redirectTTCodes: undefined,
         blockingStrategy: undefined,
         challengingStrategy: undefined,
+        challengeNewVisitorPaths: undefined,
     };
     for (const [k, v] of Object.entries({ ...defaults, ...overrides })) {
         integrationConfig[k] = v;
@@ -176,3 +177,105 @@ beforeEach(() => {
 });
 
 registerSharedIntegrationTests(cloudfrontIntegrationAdapter, setConfig);
+
+describe('challengeNewVisitorPaths', () => {
+    const PAGE = '/uk/products/jacket-1';
+    const challenge = vi.fn();
+    const validateChallenge = vi.fn();
+    const send = (path: string, options: IntegrationInvokeOptions = {}) => cloudfrontIntegrationAdapter.invoke({ path, ...options });
+    const allowed = (reasons: number[]) => {
+        const response = buildRTIResponse();
+        return { ...response, cheqDetection: { ...response.cheqDetection, reasons } };
+    };
+
+    beforeEach(() => {
+        challenge.mockResolvedValue({ status: '403', body: 'challenge' });
+        validateChallenge.mockResolvedValue(false);
+        setConfig({ challenge, validateChallenge, challengeNewVisitorPaths: ['/products/'] });
+    });
+
+    it.each([[PAGE], ['/%70roducts/jacket-1'], ['/PRODUCTS/jacket-1'], ['/products%2fjacket-1'], ['//products/jacket-1'], ['/products/%zz']])('challenges a new visitor on %s', async (path) => {
+        expect((await send(path)).status).toBe(403);
+        expect(challenge).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([['/products/x'], ['//products/x'], ['/a/..%2fproducts/x'], ['/a/../products/x'], ['/products;v=1/x'], ['/%2570roducts/x'], ['/%5cproducts/x'], ['/./products/x']])('an anchored pattern also matches %s', async (path) => {
+        setConfig({ challenge, validateChallenge, challengeNewVisitorPaths: ['^/products/'] });
+        expect((await send(path)).status).toBe(403);
+    });
+
+    it.each([['/static/app;v=2.js'], ['/a//b'], ['/img/https%3A%2F%2Fcdn.example.com%2Fx.jpg'], ['/x/../cart']])('does not challenge an unusual path that is not listed: %s', async (path) => {
+        expect((await send(path)).passedThrough).toBe(true);
+        expect(challenge).not.toHaveBeenCalled();
+    });
+
+    it('lets a visitor with a solved challenge through, with the verdict', async () => {
+        validateChallenge.mockResolvedValue(true);
+        const result = await send(PAGE);
+        expect(result.passedThrough).toBe(true);
+        expect(result.headers['x-cheq-rti-result']).toBeDefined();
+    });
+
+    it.each([
+        ['Google and Bing', [116, 20, 112, 115, 6, -27, -29]],
+        ['Google ads crawler', [116, 20, 112, 6, -26, -29]],
+        ['Google tools without a crawler name', [20, 112, 6, -27]],
+        ['Meta', [117, 112, 115]],
+    ])('does not challenge a confirmed crawler: %s', async (_name, reasons) => {
+        mockCallRTI.mockResolvedValue(allowed(reasons));
+        expect((await send(PAGE)).passedThrough).toBe(true);
+    });
+
+    it.each([
+        ['only has the name of one', [116, 112, 115]],
+        ['has the name of one and a hosting address', [116, 112, 101, 6]],
+        ['comes through a Google user-triggered fetcher', [20, 6, -24, -29]],
+        ['uses the name Googlebot through such a fetcher', [116, 20, 112, 6, -24, -29]],
+        ['has no reasons', []],
+    ])('challenges a client that %s', async (_name, reasons) => {
+        mockCallRTI.mockResolvedValue(allowed(reasons));
+        expect((await send(PAGE)).status).toBe(403);
+    });
+
+    it.each([
+        ['another page', '/cart', {}, {}],
+        ['a CORS preflight', PAGE, { method: 'OPTIONS' }, {}],
+        ['a POST to another page', '/cart', { method: 'POST' }, {}],
+        ['MONITORING', PAGE, {}, { mode: Mode.MONITORING }],
+        ['no list', PAGE, {}, { challengeNewVisitorPaths: undefined }],
+        ['an empty list', PAGE, {}, { challengeNewVisitorPaths: [] }],
+        ['no challenge configured', PAGE, {}, { challenge: undefined }],
+    ])('does nothing for %s', async (_name, path, options, overrides) => {
+        setConfig({ challenge, validateChallenge, challengeNewVisitorPaths: ['/products/'], ...overrides });
+        expect((await send(path, options)).passedThrough).toBe(true);
+        expect(challenge).not.toHaveBeenCalled();
+    });
+
+    it.each([['POST'], ['PUT'], ['HEAD']])('challenges a %s to a listed page as well', async (method) => {
+        expect((await send(PAGE, { method })).status).toBe(403);
+        validateChallenge.mockResolvedValue(true);
+        expect((await send(PAGE, { method })).passedThrough).toBe(true);
+    });
+
+    it('challenges a suspicious POST to a listed page, which is forwarded elsewhere', async () => {
+        const response = buildRTIResponse();
+        mockCallRTI.mockResolvedValue({ ...response, decision: { ...response.decision, verdict: 'suspicious' } });
+        expect((await send(PAGE, { method: 'POST' })).status).toBe(403);
+        expect((await send('/cart', { method: 'POST' })).passedThrough).toBe(true);
+    });
+
+    it('still blocks malicious traffic, also with a solved challenge', async () => {
+        validateChallenge.mockResolvedValue(true);
+        const response = buildRTIResponse();
+        mockCallRTI.mockResolvedValue({ ...response, decision: { ...response.decision, verdict: 'malicious' } });
+        expect((await send(PAGE)).body).toContain('blocked');
+        expect(challenge).not.toHaveBeenCalled();
+    });
+
+    it('fails open when the challenge throws or a pattern is not a valid regex', async () => {
+        challenge.mockRejectedValue(new Error('x'));
+        expect((await send(PAGE)).passedThrough).toBe(true);
+        setConfig({ challenge, validateChallenge, challengeNewVisitorPaths: ['('] });
+        expect((await send(PAGE)).passedThrough).toBe(true);
+    });
+});
