@@ -352,8 +352,13 @@ challengeNewVisitorPaths: ['/products/'],   // regex strings, not case-sensitive
 - Off by default. It needs `Mode.BLOCKING` and a configured `challenge`. RTI still checks every request, and blocked traffic
   stays blocked.
 - **Real visitors see it too,** for a moment or with a click, depending on the Turnstile widget mode. A solved challenge is
-  remembered for `sessionTtlSeconds` (300 by default); raise it, for example to `3600`, when you use this option. Visitors
-  without cookies or JavaScript cannot pass.
+  remembered for `sessionTtlSeconds` (300 by default). Visitors without cookies or JavaScript cannot pass.
+- **Keep `sessionTtlSeconds` short, 300 to 900.** Until it expires, one solved challenge opens every listed page for that
+  visitor. A tool that does solve the challenge gets that time too.
+- **Limit requests per IP address on these pages,** for example with an AWS WAF rate-based rule. With `bindSessionToIp` a
+  solved challenge is tied to one address, so the limit caps what a single solved challenge is worth.
+- **Keep malicious traffic on a block** (`blockingStrategy: ACCESS_DENIED`, the default). With `blockingStrategy: CAPTCHA`
+  a solved challenge also lets traffic through that RTI calls malicious.
 - **SEO:** crawlers that RTI confirms by their IP address and your policies allow are not challenged and get the normal page:
   Google (Search, Ads, Shopping, Search Console tests), Bing and Meta (Facebook, Instagram and WhatsApp previews). A client
   that only uses such a name is challenged, and so is a request that comes through one of Google's user-triggered tools
@@ -373,9 +378,30 @@ challengeNewVisitorPaths: ['/products/'],   // regex strings, not case-sensitive
 - On origin-request, pages that CloudFront answers from its cache never reach the Lambda. Use viewer-request.
 - **Use it with `bindSessionToIp: true`** (in `turnstileConfig`). Otherwise one solved challenge, copied with its
   User-Agent, opens the listed pages from any number of IP addresses until it expires.
-- A service that runs a real browser and solves challenges can still get through, one address at a time.
+- A service that runs a real browser and solves challenges can still get through, one address at a time and for as long
+  as `sessionTtlSeconds`.
 
 Try it on staging first, then on a few pages in production, and compare conversion before you extend it.
+
+### Custom Param 1 on a challenge answer
+
+Custom Param 1 carries the event type (`page_load`, …). On the request that carries a solved challenge it is
+`captcha_answer` instead, so these requests can be selected in reports and in **Defend → Policy Management**.
+
+A solved challenge is refused (HTTP 403) when a tag session was found for the visitor and RTI identifies the browser as
+automated (`cheqDetection.isAutomated`), whatever verdict a policy assigned: a tool that solves the challenge does not get
+a session for it. This needs the CHEQ tag on your pages or on the challenge page (`tagHtml`).
+
+`refuseChallengeAnswerReasons` (off by default) adds your own conditions: combinations of RTI reason codes that identify a
+browser which must not pass by solving the challenge. The answer is refused when its reasons contain every code of one
+combination:
+
+```typescript
+refuseChallengeAnswerReasons: [[-1001], [-1002, -1003]],   // code -1001, or codes -1002 and -1003 together
+```
+
+It is checked on the answer only, so it never affects a visitor who is not at the challenge. The codes in the example are
+placeholders: ask your CHEQ contact for the current list, and review it from time to time, because the tools change.
 
 ### Action Routing
 
@@ -445,6 +471,7 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | `maxDurationMs` | `number` | `4000` viewer-request, `10000` origin-request | One time limit shared by everything the Lambda waits for in a request (RTI, challenge verification, logger). Each call also keeps its own timeout. Keep it below 5000 on viewer-request, where CloudFront stops the Lambda. |
 | `circuitBreaker` | `{ failureThreshold: number, openMs: number }` | `undefined` (off) | Skips RTI for `openMs` after `failureThreshold` failed calls in a row, so an RTI outage does not slow down every request. **Requests pass without a check while it is open**, without `x-cheq-rti-result`. Each Lambda container counts on its own. Example: `{ failureThreshold: 5, openMs: 30000 }`. |
 | `edgeSignals` | `boolean` | `true` | Sends the visitor's JA4 as Custom Param 3 and `edge_suspicious` as Custom Param 4 when the request headers contradict each other. See [Edge signals](#edge-signals-custom-param-3-and-4). |
+| `refuseChallengeAnswerReasons` | `number[][]` | `undefined` | Combinations of RTI reason codes; a solved challenge whose reasons contain one whole combination is refused. See [Custom Param 1 on a challenge answer](#custom-param-1-on-a-challenge-answer). |
 | `challengeNewVisitorPaths` | `string[]` | `undefined` | Page paths (regex strings) where every new visitor gets the challenge once. See [Challenge for new visitors](#challenge-for-new-visitors). |
 | `rtiServiceURI` | `string` | `'https://rti-global.cheqzone.com/defend/4.1/traffic'` | Override the RTI service endpoint. Leave `undefined` for production. Set to a dev/staging URL for testing. |
 | `rtiLoggerURI` | `string` | `'https://rtilogger.production.cheq-platform.com'` | Override the RTI logger endpoint. Leave `undefined` for production. |
@@ -913,6 +940,14 @@ The settings live in the `turnstile` block at the top of [`src/config.ts`](src/c
 `sessionTtlSeconds` (default 300) sets how long a solved challenge is remembered. It must be a positive whole number of seconds; any other value (0, negative, fractional, a string) logs a warning and 300 is used.
 
 `allowedHostnames` (optional, e.g. `["www.example.com"]`) lists the hostnames the challenge page is served on. Cloudflare reports the hostname a token was solved on; it must be one of these, and the redirect after the challenge goes there. Leave it unset on **viewer-request**: the request's Host header is used. Set it on **origin-request** when the origin request policy does not forward `host` (the `-no-host` policies): the Lambda then sees the origin's own domain, so without the list every verification fails and the redirect would point at the origin.
+
+`tagHtml` (optional) is the HTML of your CHEQ tag, the `<script …>` snippet you have on your pages, inserted into the challenge page as it is. The tag then examines the browser while the visitor solves the challenge, and its cookies (`_cq_duid`, `_cq_pvid`, `_cq_s`) arrive with the answer, so RTI knows the device, the page view and the tag session of the visitor who solved it. The page waits up to 3 seconds for the tag. Give this copy of the tag its own channel, `data-ch='captcha_page'`, so that the page views it records are labelled and can be told apart from the views of your real pages:
+
+```typescript
+tagHtml: "<script async src='https://…/i/….js' data-ch='captcha_page' class='ct_clicktrue_…'></script>",
+```
+
+`autoContinue` (optional, default `false`) continues to the website as soon as the challenge is solved (and the tag, when `tagHtml` is set, has answered), without a click on the button. The button stays as a fallback. Leave it off where the challenge protects pages against scraping tools: the click on the button is a step that a tool which solves the widget does not take by itself.
 
 `submitMethod` (optional, default `"POST"`) is how the solved widget is sent back. `"POST"` keeps the single-use Turnstile token out of the URL, browser history, logs and Referer, and needs **`IncludeBody: true`** on the Lambda@Edge association (and POST allowed on the behaviour). `"GET"` needs nothing but puts the token in the URL. A POSTed answer that arrives without a body is answered with a GET form plus an error in the logs, so a missing IncludeBody never traps visitors.
 

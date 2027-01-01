@@ -40,6 +40,18 @@ export interface TurnstileSettings {
      * example from Wi-Fi to mobile data, is challenged again. Turning it on or off invalidates the open sessions once.
      */
     bindSessionToIp?: boolean;
+    /**
+     * Optional. The HTML of your CHEQ tag (the `<script …>` snippet you have on your pages), inserted into the challenge
+     * page as it is. The tag then examines the browser while the visitor solves the challenge, and its cookies
+     * (`_cq_duid`, `_cq_pvid`, `_cq_s`) arrive with the answer, so RTI judges the browser itself and not only the request.
+     * The page waits up to 3 seconds for the tag before the visitor can continue.
+     */
+    tagHtml?: string;
+    /**
+     * Off by default. Continues to the website as soon as the challenge is solved (and the tag, when `tagHtml` is set,
+     * has answered), without a click on the button. The button stays as a fallback.
+     */
+    autoContinue?: boolean;
 }
 
 const isPlaceholder = (value: string | undefined): boolean => !value || value.trim() === "" || value.trim() === "REPLACE_ME";
@@ -330,6 +342,7 @@ function challengePage(settings: TurnstileSettings, uri: string, returnPath: str
 <title>Security verification</title>
 <link rel="preconnect" href="https://challenges.cloudflare.com">
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+${settings.tagHtml ?? ""}
 <style>
     *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { height: 100%; }
@@ -491,16 +504,32 @@ function challengePage(settings: TurnstileSettings, uri: string, returnPath: str
     if (location.hash && originalUrl.value.indexOf('#') === -1) { originalUrl.value += location.hash; }
     var btn = document.getElementById('submit-btn');
     var loading = document.getElementById('loading');
-    function onTurnstileSuccess(token) {
+    // With a tag on the page, wait until it has answered (it then sets _cq_pvid), at most 3 seconds, so its result
+    // arrives together with the answer.
+    var waitForTag = ${settings.tagHtml ? "true" : "false"};
+    var autoContinue = ${settings.autoContinue ? "true" : "false"};
+    var form = document.getElementById('captcha-form');
+    var solvedAt = 0;
+    function tagAnswered() { return /(^|; )_cq_pvid=/.test(document.cookie); }
+    function proceed() {
+        if (!solvedAt) return;
+        if (waitForTag && !tagAnswered() && Date.now() - solvedAt < 3000) { setTimeout(proceed, 100); return; }
         btn.disabled = false;
         loading.classList.remove('show');
+        if (autoContinue) { autoContinue = false; if (form.requestSubmit) form.requestSubmit(); else { loading.classList.add('show'); form.submit(); } }
+    }
+    function onTurnstileSuccess(token) {
+        solvedAt = Date.now();
+        if (waitForTag) loading.classList.add('show');
+        proceed();
     }
     // Error, expiry or timeout of the widget: the token is gone, so block submit and drop the spinner.
     function onTurnstileReset() {
+        solvedAt = 0;
         btn.disabled = true;
         loading.classList.remove('show');
     }
-    document.getElementById('captcha-form').addEventListener('submit', function() {
+    form.addEventListener('submit', function() {
         btn.disabled = true;
         loading.classList.add('show');
     });

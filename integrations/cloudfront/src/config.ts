@@ -85,6 +85,15 @@ export interface CloudfrontConfig extends Config {
     challengeNewVisitorPaths?: string[];
 
     /**
+     * Off by default. Combinations of RTI reason codes that identify a browser which must not pass by solving the
+     * challenge. A request that carries a solved challenge is answered with 403, and gets no session, when its reasons
+     * (`cheqDetection.reasons`) contain every code of one combination, for example `[[-1001], [-1002, -1003]]`: code -1001,
+     * or codes -1002 and -1003 together. It applies to the answer only, never to other requests. The codes come from the
+     * CHEQ tag, so the tag must run on the challenge page (`tagHtml`). Ask your CHEQ contact for the current list.
+     */
+    refuseChallengeAnswerReasons?: number[][];
+
+    /**
      * The list of headers to keep in the request that will be sent to RTI. 
      * This is optional and can be used to reduce the size of the request if there are many headers that are not needed. 
      * If not provided (meaning empty array, null or undefined are not allowed), all headers will be kept.

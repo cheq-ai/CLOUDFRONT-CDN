@@ -1068,3 +1068,25 @@ describe('bindSessionToIp', () => {
         expect(await validateChallenge(from('203.0.113.7', await solveFrom('203.0.113.7')), false)).toBe(false);
     });
 });
+
+describe('tagHtml and autoContinue', () => {
+    const TAG = "<script async src='https://tag.example.com/i/abc.js' data-ch='x' class='ct_clicktrue_1'></script>";
+    const pageOf = async (settings: TurnstileSettings): Promise<string> => (await build(settings).challenge(buildTurnstileRequest(), buildRTIResponse()) as any).body;
+
+    it('leaves the page as it was when neither is set', async () => {
+        const html = await pageOf(testSettings);
+        expect(html).not.toContain('tag.example.com');
+        expect(html).toContain('var waitForTag = false;');
+        expect(html).toContain('var autoContinue = false;');
+    });
+
+    it('puts the tag into the head as written and waits for it', async () => {
+        const html = await pageOf({ ...testSettings, tagHtml: TAG });
+        expect(html.split('</head>')[0]).toContain(TAG);
+        expect(html).toContain('var waitForTag = true;');
+    });
+
+    it('continues without a click when autoContinue is on', async () => {
+        expect(await pageOf({ ...testSettings, autoContinue: true })).toContain('var autoContinue = true;');
+    });
+});

@@ -3,9 +3,26 @@
 All notable changes to the CloudFront integration. Versions are git tags (`v1.0.0`); the version in `package.json`
 is the version you run. Upgrade instructions are in [UPGRADE.md](UPGRADE.md).
 
+## 1.3.1 — 2027-01-01
+
+No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-131).
+
+### Challenge
+
+- **Optional CHEQ tag on the challenge page** (`tagHtml` in the Turnstile settings): the tag examines the browser while
+  the visitor solves the challenge, and its device, page view and session ids arrive with the answer. Use
+  `data-ch='captcha_page'` on this copy of the tag to label its page views.
+- **Optional `autoContinue`:** the page continues by itself once the challenge is solved. Leave it off where the
+  challenge protects pages against scraping tools (README, *Setup*).
+- **Custom Param 1 is `captcha_answer`** on the request that carries a solved challenge (it was the event type).
+- **A solved challenge is refused from an automated browser:** when a tag session was found and RTI identifies the
+  browser as automated, the answer gets HTTP 403 and no session, whatever verdict a policy assigned.
+- **Optional `refuseChallengeAnswerReasons`:** combinations of RTI reason codes; a solved challenge whose reasons contain
+  one whole combination is refused. Checked on the answer only.
+
 ## 1.3.0 — 2026-12-31
 
-No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
+No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-131).
 
 ### Detection
 
@@ -24,7 +41,7 @@ No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md
 ## 1.2.0 — 2026-12-24
 
 No configuration change is required, and no visitor is treated differently until you add a policy. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-131).
 
 ### Detection
 
@@ -36,7 +53,7 @@ No configuration change is required, and no visitor is treated differently until
 ## 1.1.1 — 2026-12-23
 
 Hardening after a security review of 1.1.0. No configuration change. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-131).
 
 ### Security
 
@@ -56,7 +73,7 @@ Hardening after a security review of 1.1.0. No configuration change. Steps:
 ## 1.1.0 — 2026-12-23
 
 Contains a **security fix**; upgrading from 1.0.0 is recommended. No configuration change is required. Steps:
-[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-130).
+[UPGRADE.md, section 3.1](UPGRADE.md#31-from-1x-to-131).
 
 ### Security
 

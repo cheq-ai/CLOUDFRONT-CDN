@@ -1,5 +1,5 @@
 // cspell:ignore duid pvid
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { Mode } from '../../core/models/mode.model';
 import type { CloudFrontRequestEvent } from 'aws-lambda';
 
@@ -277,5 +277,103 @@ describe('challengeNewVisitorPaths', () => {
         expect((await send(PAGE)).passedThrough).toBe(true);
         setConfig({ challenge, validateChallenge, challengeNewVisitorPaths: ['('] });
         expect((await send(PAGE)).passedThrough).toBe(true);
+    });
+});
+
+describe('a solved challenge from an automated browser', () => {
+    const challenge = vi.fn();
+    const answer = (sessionFound: boolean | null, isAutomated: boolean, verdict = 'suspicious') => {
+        const response = buildRTIResponse();
+        mockCallRTI.mockResolvedValue({ ...response, decision: { ...response.decision, verdict }, metadata: { ...response.metadata, sessionFound }, cheqDetection: { ...response.cheqDetection, isAutomated } });
+        return cloudfrontIntegrationAdapter.invoke({ path: '/products/x', method: 'POST', querystring: 'cheq_challenge=1' });
+    };
+
+    beforeEach(() => {
+        challenge.mockResolvedValue({ status: '302', headers: { location: [{ key: 'Location', value: '/products/x' }] } });
+        setConfig({ challenge, validateChallenge: vi.fn().mockResolvedValue(false), isChallengeAnswer: () => true });
+    });
+    afterEach(() => { setConfig({ isChallengeAnswer: undefined }); });
+
+    it.each([['suspicious'], ['benign']])('is blocked when the tag ran and RTI calls the browser automated (%s verdict)', async (verdict) => {
+        const result = await answer(true, true, verdict);
+        expect(result.status).toBe(403);
+        expect(result.body).toContain('blocked');
+        expect(challenge).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['the browser is not automated', true, false],
+        ['no tag session was found', false, true],
+        ['the session is unknown', null, true],
+    ])('is verified as usual when %s', async (_name, sessionFound, isAutomated) => {
+        expect((await answer(sessionFound, isAutomated)).status).toBe(302);
+        expect(challenge).toHaveBeenCalledTimes(1);
+    });
+
+    it('is verified as usual in MONITORING', async () => {
+        setConfig({ challenge, isChallengeAnswer: () => true, mode: Mode.MONITORING });
+        expect((await answer(true, true)).status).not.toBe(403);
+    });
+});
+
+describe('Custom Param 1 on a challenge answer', () => {
+    afterEach(() => { setConfig({ isChallengeAnswer: undefined }); });
+
+    it('is captcha_answer for the request that carries a solved challenge', async () => {
+        setConfig({ challenge: vi.fn().mockResolvedValue({ status: '302', headers: {} }), isChallengeAnswer: () => true });
+        const result = await cloudfrontIntegrationAdapter.invoke({ path: '/products/x', method: 'POST', querystring: 'cheq_challenge=1' });
+        expect(result.rtiPayload.customId1).toBe('captcha_answer');
+    });
+
+    it.each([
+        ['an ordinary request', true, false],
+        ['no challenge configured', false, true],
+    ])('stays the event type for %s', async (_name, hasChallenge, isAnswer) => {
+        setConfig({ challenge: hasChallenge ? vi.fn() : undefined, isChallengeAnswer: () => isAnswer });
+        expect((await cloudfrontIntegrationAdapter.invoke({ path: '/products/x' })).rtiPayload.customId1).toBe('page_load');
+    });
+});
+
+describe('refuseChallengeAnswerReasons', () => {
+    const challenge = vi.fn();
+    const send = (reasons: number[], isAnswer = true, verdict = 'benign') => {
+        const response = buildRTIResponse();
+        mockCallRTI.mockResolvedValue({ ...response, decision: { ...response.decision, verdict }, cheqDetection: { ...response.cheqDetection, reasons } });
+        setConfig({ challenge, validateChallenge: vi.fn().mockResolvedValue(false), isChallengeAnswer: () => isAnswer, refuseChallengeAnswerReasons: [[-1001], [-1002, -1003], []] });
+        return cloudfrontIntegrationAdapter.invoke({ path: '/products/x', method: isAnswer ? 'POST' : 'GET' });
+    };
+
+    beforeEach(() => { challenge.mockResolvedValue({ status: '302', headers: {} }); });
+    afterEach(() => { setConfig({ isChallengeAnswer: undefined, refuseChallengeAnswerReasons: undefined }); });
+
+    it.each([
+        ['a single listed code', [4, -1001]],
+        ['all codes of a combination', [-1003, 9001, -1002]],
+    ])('refuses an answer with %s', async (_name, reasons) => {
+        const result = await send(reasons);
+        expect(result.status).toBe(403);
+        expect(result.body).toContain('blocked');
+        expect(challenge).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['only part of a combination', [-1002, 4]],
+        ['other reasons', [1, 3, 9001]],
+        ['no reasons (the empty combination matches nothing)', []],
+    ])('verifies an answer with %s as usual', async (_name, reasons) => {
+        expect((await send(reasons)).status).toBe(302);
+        expect(challenge).toHaveBeenCalledTimes(1);
+    });
+
+    it('never applies to a request that is not an answer', async () => {
+        expect((await send([-1001], false)).passedThrough).toBe(true);
+    });
+
+    it('does nothing in MONITORING', async () => {
+        setConfig({ mode: Mode.MONITORING });
+        const response = buildRTIResponse();
+        mockCallRTI.mockResolvedValue({ ...response, cheqDetection: { ...response.cheqDetection, reasons: [-1001] } });
+        setConfig({ challenge, isChallengeAnswer: () => true, refuseChallengeAnswerReasons: [[-1001]], mode: Mode.MONITORING });
+        expect((await cloudfrontIntegrationAdapter.invoke({ path: '/products/x', method: 'POST' })).status).not.toBe(403);
     });
 });

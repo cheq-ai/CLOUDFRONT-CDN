@@ -22,6 +22,9 @@ export enum RequestType {
   ORIGIN_REQUEST,
 }
 
+/** Sent as customId1 (Custom Param 1) for the request that carries a solved challenge, instead of the event type. */
+export const CAPTCHA_ANSWER = "captcha_answer";
+
 const logger = new RTIHttpsLoggerService(`${name}-${version}`, config);
 const rtiHelperService = new RTIHelperService(config);
 const rtiService = new RTIHttpsService(config);
@@ -76,6 +79,12 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         // in place (the browser can only send the challenge page, or nothing) before RTI and the origin see it.
         config.restoreReferer?.(cfRequest);
 
+        // A request that carries a solved challenge (config.isChallengeAnswer, e.g. the Turnstile form POST) is always
+        // handled by the challenge, whatever the verdict: with ALLOW it must not reach the origin as a stray form
+        // submission, and under the CAPTCHA strategy it is verified although other POSTs are never challenged.
+        // Block, 404 and redirect still win.
+        const challengeAnswer = config.challenge !== undefined && (config.isChallengeAnswer?.(cfRequest) ?? false);
+
         // Build RTI request payload
         const startRTI = Date.now();
 
@@ -88,7 +97,8 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             apiKey: config.apiKey,
             // isHeaderNamesOrdered is unknown so kept empty
             channel: "cloudfront-cdn-integration",
-            customId1: rtiHelperService.getEventType(requestURL.pathname, cfRequest.method),
+            // Custom Param 1: the event type, or CAPTCHA_ANSWER for the request that carries a solved challenge.
+            customId1: challengeAnswer ? CAPTCHA_ANSWER : rtiHelperService.getEventType(requestURL.pathname, cfRequest.method),
             customId2: getCfRequestId(event), // set the cloudfront request id for monitoring
             endUserParams: {
                 clientIp: cfRequest.clientIp,
@@ -143,11 +153,20 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             await atMost(logger.info(`rti_duration: ${Date.now() - startRTI}`), deadline - Date.now());
         }
 
-        // A request that carries a solved challenge (config.isChallengeAnswer, e.g. the Turnstile form POST) is always
-        // handled by the challenge, whatever the verdict: with ALLOW it must not reach the origin as a stray form
-        // submission, and under the CAPTCHA strategy it is verified although other POSTs are never challenged.
-        // Block, 404 and redirect still win.
-        const challengeAnswer = config.challenge !== undefined && (config.isChallengeAnswer?.(cfRequest) ?? false);
+        // A solved challenge is not accepted from a browser that the CHEQ tag examined (a tag session was found) and RTI
+        // identifies as automated, or whose reasons match config.refuseChallengeAnswerReasons, whatever a policy made of
+        // the verdict: a tool that solves the challenge must not get a session for it. Needs the tag on the challenge
+        // page (`tagHtml` in the example) or on the site.
+        if (challengeAnswer && config.mode === Mode.BLOCKING && isRefusedAnswer(rtiResponse)) {
+            if (isDebugEnabled) {
+                console.log("challenge answer from an automated browser, blocking");
+            }
+            return {
+                status: '403',
+                headers: { 'content-type': [{ key: 'Content-Type', value: 'text/html;charset=UTF-8' }], ...noStore },
+                body: generateDefaultBlockPage('403', 'Access Denied', rtiResponse.ids, getCfRequestId(event)),
+            };
+        }
 
         // Get action from RTI response and handle accordingly
         const action = rtiHelperService.getAction(rtiResponse);
@@ -342,6 +361,15 @@ const CHALLENGEABLE_METHODS = ['GET', 'HEAD'];
 
 if (config.challengeNewVisitorPaths?.length && config.challenge === undefined) {
     console.warn("config.challengeNewVisitorPaths is set but config.challenge is not: new visitors are not challenged");
+}
+
+function isRefusedAnswer(rtiResponse: RTIResponse): boolean {
+    if (rtiResponse.metadata?.sessionFound === true && rtiResponse.cheqDetection?.isAutomated === true) {
+        return true;
+    }
+    const reasons = rtiResponse.cheqDetection?.reasons ?? [];
+    // An empty combination would match every answer: ignore it.
+    return (config.refuseChallengeAnswerReasons ?? []).some((combination) => combination.length > 0 && combination.every((code) => reasons.includes(code)));
 }
 
 // A crawler that RTI confirms by its IP address: reason 20 is an address of Google's or Bing's crawlers, 117 one of Meta's.
