@@ -941,11 +941,18 @@ The settings live in the `turnstile` block at the top of [`src/config.ts`](src/c
 
 `allowedHostnames` (optional, e.g. `["www.example.com"]`) lists the hostnames the challenge page is served on. Cloudflare reports the hostname a token was solved on; it must be one of these, and the redirect after the challenge goes there. Leave it unset on **viewer-request**: the request's Host header is used. Set it on **origin-request** when the origin request policy does not forward `host` (the `-no-host` policies): the Lambda then sees the origin's own domain, so without the list every verification fails and the redirect would point at the origin.
 
-`tagHtml` (optional) is the HTML of your CHEQ tag, the `<script …>` snippet you have on your pages, inserted into the challenge page as it is. The tag then examines the browser while the visitor solves the challenge, and its cookies (`_cq_duid`, `_cq_pvid`, `_cq_s`) arrive with the answer, so RTI knows the device, the page view and the tag session of the visitor who solved it. The page waits up to 3 seconds for the tag. Give this copy of the tag its own channel, `data-ch='captcha_page'`, so that the page views it records are labelled and can be told apart from the views of your real pages:
+`tagHtml` (optional) is the HTML of your CHEQ tag, the `<script …>` snippet you have on your pages, inserted into the challenge page as it is. The tag then examines the browser while the visitor solves the challenge, and its cookies (`_cq_duid`, `_cq_pvid`, `_cq_s`) arrive with the answer, so RTI knows the device, the page view and the tag session of the visitor who solved it. The page waits up to 3 seconds for the tag.
+
+**Paste the snippet exactly as it is on your pages. Do not change any of its attributes** (`src`, `data-ch`, `class`, `data-jsonp`, …): they belong to the tag. A template string keeps its quotes and line breaks:
 
 ```typescript
-tagHtml: "<script async src='https://…/i/….js' data-ch='captcha_page' class='ct_clicktrue_…'></script>",
+tagHtml: `<script async
+  src='https://…/….js'
+  data-ch='…' class='ct_clicktrue_…' data-jsonp='onCheqResponse'>
+</script>`,
 ```
+
+With the tag on it, the challenge page is recorded as a page view of that tag, in addition to the page that follows a solved challenge. To tell the two apart in the RTI data, use Custom Param 1: the request that carries a solved challenge has `captcha_answer`.
 
 `autoContinue` (optional, default `false`) continues to the website as soon as the challenge is solved (and the tag, when `tagHtml` is set, has answered), without a click on the button. The button stays as a fallback. Leave it off where the challenge protects pages against scraping tools: the click on the button is a step that a tool which solves the widget does not take by itself.
 

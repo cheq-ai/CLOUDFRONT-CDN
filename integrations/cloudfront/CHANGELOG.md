@@ -10,8 +10,8 @@ No configuration change is required. Steps: [UPGRADE.md, section 3.1](UPGRADE.md
 ### Challenge
 
 - **Optional CHEQ tag on the challenge page** (`tagHtml` in the Turnstile settings): the tag examines the browser while
-  the visitor solves the challenge, and its device, page view and session ids arrive with the answer. Use
-  `data-ch='captcha_page'` on this copy of the tag to label its page views.
+  the visitor solves the challenge, and its device, page view and session ids arrive with the answer. Paste the tag
+  exactly as it is on your pages, without changing any of its attributes.
 - **Optional `autoContinue`:** the page continues by itself once the challenge is solved. Leave it off where the
   challenge protects pages against scraping tools (README, *Setup*).
 - **Custom Param 1 is `captcha_answer`** on the request that carries a solved challenge (it was the event type).

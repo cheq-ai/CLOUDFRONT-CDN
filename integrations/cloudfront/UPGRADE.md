@@ -91,7 +91,7 @@ Files you may have edited locally and must diff before copying over: `src/config
 | `submitMethod` | `"POST"` (default) | Keeps the one-time token out of URLs, logs and history. Needs *Include body* (above). `"GET"` needs nothing but puts the token in the URL |
 | `allowedHostnames` | leave unset with viewer-request; set to your public hostnames with origin-request when the policy does **not** forward `host` | The hostname Cloudflare verified must match the site the visitor is on |
 | `bindSessionToIp` | leave unset (off); `true` together with `challengeNewVisitorPaths` | 1.3.0. A solved CAPTCHA is valid from the visitor's IP address only. A visitor whose address changes solves it again |
-| `tagHtml` | leave unset, or your CHEQ tag snippet with `data-ch='captcha_page'` | 1.3.1. Runs the CHEQ tag on the CAPTCHA page, so RTI gets the device, page view and session of the visitor who solves it |
+| `tagHtml` | leave unset, or your CHEQ tag snippet exactly as it is on your pages (do not change its attributes) | 1.3.1. Runs the CHEQ tag on the CAPTCHA page, so RTI gets the device, page view and session of the visitor who solves it |
 | `autoContinue` | leave unset (off) | 1.3.1. The CAPTCHA page continues by itself once solved. Keep it off where the CAPTCHA protects pages against scraping tools: the click is a step they do not take by themselves |
 
 ---
